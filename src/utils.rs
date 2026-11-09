@@ -103,11 +103,13 @@ pub fn run_commands(commands: &[String]) -> Fallible<()> {
 
 /// An event from sway, as far as the daemon cares.
 pub enum SwayEvent {
-    /// An input device was removed or configured. What the event reports
-    /// isn't kept: by the time it is read it may be out of date.
+    /// An input device was configured. What the event reports isn't kept:
+    /// by the time it is read it may be out of date.
     Input,
     /// An input device was added; its GET_INPUTS object.
     DeviceAdded(Value),
+    /// An input device was removed.
+    DeviceRemoved,
     /// Outputs were connected, disconnected or changed.
     Output,
     /// A tick sent with `swaymsg -t send_tick`, with its payload.
@@ -139,6 +141,7 @@ fn decode_event(kind: u32, payload: &[u8]) -> SwayEvent {
         INPUT_EVENT if payload["change"] == "added" => {
             SwayEvent::DeviceAdded(payload["input"].take())
         }
+        INPUT_EVENT if payload["change"] == "removed" => SwayEvent::DeviceRemoved,
         INPUT_EVENT => SwayEvent::Input,
         OUTPUT_EVENT => SwayEvent::Output,
         // The tick sent to every new subscriber is no reload.
