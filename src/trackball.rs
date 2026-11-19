@@ -8,8 +8,8 @@
 
 use crate::quoting::input_device;
 use crate::traits::{
-    sway_accel_profile, InputHandler, PrimitiveToSwayType, SwayTypeToPrimitive, ACCEL_PROFILE_SET,
-    TRACKBALL_PROFILE,
+    forget_accel_profile, sway_accel_profile, InputHandler, PrimitiveToSwayType,
+    SwayTypeToPrimitive, ACCEL_PROFILE_SET, TRACKBALL_PROFILE,
 };
 use crate::utils;
 use crate::Message;
@@ -18,7 +18,6 @@ use log::info;
 use serde_json::Value;
 use std::error::Error;
 use std::sync::mpsc::Sender;
-use swayipc::Connection as SwayConnection;
 
 const TRACKBALL_SCHEMA: &str = "org.gnome.desktop.peripherals.trackball";
 const MOUSE_SCHEMA: &str = "org.gnome.desktop.peripherals.mouse";
@@ -63,7 +62,6 @@ pub struct TrackballHandler {
     /// The mouse settings: a mouse profile decides what "default" means for
     /// a trackball.
     mouse_settings: Settings,
-    sway_connection: SwayConnection,
 }
 
 impl TrackballHandler {
@@ -74,7 +72,6 @@ impl TrackballHandler {
         Some(TrackballHandler {
             settings: Settings::new(TRACKBALL_SCHEMA),
             mouse_settings: Settings::new(MOUSE_SCHEMA),
-            sway_connection: SwayConnection::new().unwrap(),
         })
     }
 
@@ -155,7 +152,7 @@ impl TrackballHandler {
 
     fn apply(&mut self, parts: Parts) -> Result<(), Box<dyn Error>> {
         let commands = self.commands(&utils::get_inputs_json()?, parts);
-        utils::run_command_list(&mut self.sway_connection, &commands)?;
+        utils::run_commands(&commands)?;
         Ok(())
     }
 }
@@ -207,15 +204,15 @@ impl InputHandler for TrackballHandler {
     fn settings(&self) -> &Settings {
         &self.settings
     }
-    fn sway_connection(&mut self) -> &mut SwayConnection {
-        &mut self.sway_connection
+    fn reset(&mut self) {
+        forget_accel_profile(TRACKBALL_PROFILE);
     }
     fn apply_all(&mut self) -> Result<(), Box<dyn Error>> {
         self.apply(Parts::ALL)
     }
     fn device_added(&mut self, device: &Value) -> Result<(), Box<dyn Error>> {
         let commands = self.commands(std::slice::from_ref(device), Parts::ALL);
-        utils::run_command_list(&mut self.sway_connection, &commands)?;
+        utils::run_commands(&commands)?;
         Ok(())
     }
 
