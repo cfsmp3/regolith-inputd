@@ -3,6 +3,7 @@ pub use crate::ibus_engines::EngineLabel;
 pub(crate) use crate::ibus_engines::DEFAULT_LAYOUT;
 use crate::input_method::InputMethod;
 use crate::quoting::{sway_argument, Unquotable};
+use crate::sway;
 use crate::xkb_rules::XkbRules;
 use crate::{InputHandler, Message};
 use gio::prelude::{SettingsExt, SettingsExtManual};
@@ -16,7 +17,6 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::mpsc::Sender;
 use std::sync::OnceLock;
-use swayipc::Connection as SwayConnection;
 
 /// The XKB protocol allows no more than four layouts in one keymap. GNOME
 /// splits the usable sources into groups that fit, and keeps the locale's
@@ -394,7 +394,6 @@ fn unescape(text: &str) -> String {
 
 pub struct InputSourcesHandler {
     settings: Settings,
-    sway_connection: SwayConnection,
     input_method: InputMethod,
     /// The `sources` value last applied, and what it gave.
     applied: (Vec<(String, String)>, Vec<EffectiveSource>),
@@ -405,13 +404,11 @@ pub struct InputSourcesHandler {
 impl InputSourcesHandler {
     pub fn new() -> InputSourcesHandler {
         let settings = Settings::new("org.gnome.desktop.input-sources");
-        let sway_connection = SwayConnection::new().unwrap();
         // Watch before the first list is applied: an engine list IBus
         // reports from now on is followed.
         let engine_lists = Cell::new(Some(ibus_engines::watch()));
         InputSourcesHandler {
             settings,
-            sway_connection,
             input_method: InputMethod::start(),
             applied: Default::default(),
             engine_lists,
@@ -459,7 +456,7 @@ impl InputSourcesHandler {
         }
         let cmd = xkb_options_command(&options)?;
         info!("{cmd}");
-        self.sway_connection().run_command(cmd)?;
+        sway::run_command(cmd)?;
         Ok(())
     }
 }
@@ -506,9 +503,6 @@ impl InputHandler for InputSourcesHandler {
     }
     fn settings(&self) -> &Settings {
         &self.settings
-    }
-    fn sway_connection(&mut self) -> &mut swayipc::Connection {
-        &mut self.sway_connection
     }
     fn engine_list_changed(&mut self) -> Result<(), Box<dyn Error>> {
         self.follow_engine_list()

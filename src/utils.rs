@@ -1,11 +1,9 @@
-use log::{error, info, warn};
+use crate::sway;
+use log::{info, warn};
 use serde_json::Value;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::os::unix::net::UnixStream;
-use std::{fmt::Display, thread, time::Duration};
-use swayipc::{
-    CommandType, Connection as SwayConnection, Error as SwayError, Fallible, Input, Success, MAGIC,
-};
+use swayipc::{Error as SwayError, Fallible, Input, MAGIC};
 
 const WORKSPACE_EVENT: u32 = 0x8000_0000;
 const OUTPUT_EVENT: u32 = 0x8000_0001;
@@ -33,19 +31,16 @@ pub fn receive_message(stream: &mut UnixStream) -> Fallible<(u32, Vec<u8>)> {
 /// sway's input devices, untyped. swayipc's `Input` requires `vendor` and
 /// `product`, which sway reports for libinput devices only: virtual
 /// keyboards (on-screen keyboards, remote-desktop servers) and the wlroots
-/// X11/Wayland backends' devices have neither.
+/// X11/Wayland backends' devices have neither. They are the current sway's.
 pub fn get_inputs_json() -> Fallible<Vec<serde_json::Value>> {
-    let mut stream: UnixStream = SwayConnection::new()?.into();
-    stream.write_all(&CommandType::GetInputs.encode())?;
-    CommandType::GetInputs.decode(receive_message(&mut stream)?)
+    sway::current().ok_or_else(sway::gone)?.get_inputs_json()
 }
 
 /// sway's outputs, untyped, disabled ones included. swayipc's `Output`
-/// requires fields sway leaves out for some outputs.
+/// requires fields sway leaves out for some outputs. They are the current
+/// sway's.
 pub fn get_outputs_json() -> Fallible<Vec<serde_json::Value>> {
-    let mut stream: UnixStream = SwayConnection::new()?.into();
-    stream.write_all(&CommandType::GetOutputs.encode())?;
-    CommandType::GetOutputs.decode(receive_message(&mut stream)?)
+    sway::current().ok_or_else(sway::gone)?.get_outputs_json()
 }
 
 /// The input devices swayipc's `Input` can describe; the others are left out.
@@ -76,29 +71,21 @@ pub fn offers(device: &Value, setting: &str) -> bool {
     device["libinput"].get(setting).is_some()
 }
 
-/// Run `commands` as one command list, so no other client's command can come
-/// between them. A command sway rejects is logged; the others still run.
-pub fn run_command_list(connection: &mut SwayConnection, commands: &[String]) -> Fallible<()> {
+/// Run `commands` on the current sway as one command list, so no other
+/// client's command can come between them. A command sway rejects is
+/// logged; the others still run.
+pub fn run_commands(commands: &[String]) -> Fallible<()> {
     if commands.is_empty() {
         return Ok(());
     }
     let list = commands.join("; ");
     info!("Executing command: {list}");
-    for outcome in connection.run_command(&list)? {
+    for outcome in sway::run_command(&list)? {
         if let Err(e) = outcome {
             warn!("sway rejected part of {list:?}: {e}");
         }
     }
     Ok(())
-}
-
-/// [`run_command_list`] on a connection of its own, for callers that may run
-/// alongside a handler's own commands.
-pub fn run_commands(commands: &[String]) -> Fallible<()> {
-    if commands.is_empty() {
-        return Ok(());
-    }
-    run_command_list(&mut SwayConnection::new()?, commands)
 }
 
 /// An event from sway, as far as the daemon cares.
@@ -119,23 +106,11 @@ pub enum SwayEvent {
     Other,
 }
 
-/// sway's input, output, tick and workspace events. Subscribed to over a
-/// connection of its own, so that input events swayipc's `Input` can't
-/// decode (devices without vendor or product ids) still get through.
-pub fn subscribe_to_events() -> Fallible<impl Iterator<Item = Fallible<SwayEvent>>> {
-    let events = r#"["input", "output", "tick", "workspace"]"#;
-    let mut stream: UnixStream = SwayConnection::new()?.into();
-    stream.write_all(&CommandType::Subscribe.encode_with(events))?;
-    let reply: Success = CommandType::Subscribe.decode(receive_message(&mut stream)?)?;
-    if !reply.success {
-        return Err(SwayError::SubscriptionFailed(events.to_string()));
-    }
-    Ok(std::iter::from_fn(move || {
-        Some(receive_message(&mut stream).map(|(kind, payload)| decode_event(kind, &payload)))
-    }))
-}
-
-fn decode_event(kind: u32, payload: &[u8]) -> SwayEvent {
+/// What an event the daemon subscribed to with its input, output, tick and
+/// workspace events is to it. The event's payload was read whole, so one
+/// that doesn't decode (devices without vendor or product ids) still gets
+/// through.
+pub(crate) fn decode_event(kind: u32, payload: &[u8]) -> SwayEvent {
     let mut payload: Value = serde_json::from_slice(payload).unwrap_or_default();
     match kind {
         INPUT_EVENT if payload["change"] == "added" => {
@@ -151,28 +126,6 @@ fn decode_event(kind: u32, payload: &[u8]) -> SwayEvent {
         },
         WORKSPACE_EVENT if payload["change"] == "reload" => SwayEvent::WorkspaceReload,
         _ => SwayEvent::Other,
-    }
-}
-
-pub fn retry_action<F, T, E>(action: F, max_retry: usize, duration_before_retry: Duration) -> T
-where
-    F: Fn() -> Result<T, E>,
-    E: Display,
-{
-    let mut retries_left = max_retry;
-    loop {
-        match action() {
-            Ok(res) => break res,
-            Err(e) => {
-                if retries_left == 0 {
-                    error!("{e}");
-                    panic!();
-                }
-                warn!("{e}");
-                retries_left -= 1;
-                thread::sleep(duration_before_retry);
-            }
-        }
     }
 }
 
