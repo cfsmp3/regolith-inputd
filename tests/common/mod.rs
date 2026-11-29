@@ -20,6 +20,7 @@ const RUN_COMMAND: u32 = 0;
 const SUBSCRIBE: u32 = 2;
 const GET_OUTPUTS: u32 = 3;
 const GET_TREE: u32 = 4;
+const GET_VERSION: u32 = 7;
 const GET_CONFIG: u32 = 9;
 const SEND_TICK: u32 = 10;
 const GET_BINDING_STATE: u32 = 12;
@@ -33,7 +34,7 @@ const INPUT_EVENT: u32 = 0x8000_0015;
 
 /// What sway reports for the attached devices: a keyboard, and a clickpad
 /// whose libinput default is software buttons in areas.
-const INPUTS: &str = r#"[
+pub const INPUTS: &str = r#"[
   {"identifier": "1:1:AT_Translated_Set_2_keyboard", "name": "AT Translated Set 2 keyboard",
    "vendor": 1, "product": 1, "type": "keyboard",
    "xkb_active_layout_name": "English (US)", "xkb_layout_names": ["English (US)"],
@@ -66,8 +67,9 @@ pub struct FakeSway {
 struct State {
     inputs: Value,
     outputs: Value,
-    /// The text of the configuration file, as `get_config` reports it.
-    config: String,
+    /// The main configuration file sway has loaded, and its text as loaded,
+    /// as GET_VERSION and GET_CONFIG report them.
+    config: (PathBuf, String),
     /// The binding mode sway is in.
     mode: String,
     /// Subscribed clients, with the events they subscribed to.
@@ -234,20 +236,14 @@ impl State {
 }
 
 impl FakeSway {
-    fn start(
-        socket: &Path,
-        inputs: &str,
-        outputs: &str,
-        config: &str,
-        rules: Option<&str>,
-    ) -> FakeSway {
+    fn start(socket: &Path, inputs: &str, outputs: &str, rules: Option<&str>) -> FakeSway {
         let listener = UnixListener::bind(socket).unwrap();
         let commands = Arc::new(Mutex::new(Vec::new()));
         let subscribed = Arc::new(Mutex::new(false));
         let state = Arc::new(Mutex::new(State {
             inputs: serde_json::from_str(inputs).unwrap(),
             outputs: serde_json::from_str(outputs).unwrap(),
-            config: config.to_string(),
+            config: Default::default(),
             mode: String::from("default"),
             subscribers: Vec::new(),
             tree_requests: 0,
@@ -304,14 +300,6 @@ impl FakeSway {
         let mut state = self.state.lock().unwrap();
         state.outputs = serde_json::from_str(outputs).unwrap();
         state.emit(OUTPUT_EVENT, "output", r#"{"change": "unspecified"}"#);
-    }
-
-    /// Load the configuration again, as `swaymsg reload` does: sway drops the
-    /// bindings added at runtime and announces the reload.
-    pub fn reload(&self) {
-        let mut state = self.state.lock().unwrap();
-        state.mode = String::from("default");
-        state.emit(WORKSPACE_EVENT, "workspace", r#"{"change": "reload"}"#);
     }
 
     /// Enter binding mode `mode`, as a binding with `mode <name>` does.
@@ -446,6 +434,48 @@ impl FakeSway {
         }
     }
 
+    /// Load `path` as sway's main configuration file, as sway does at
+    /// startup: GET_VERSION reports it as loaded, GET_CONFIG sends its text.
+    pub fn load_config(&self, path: &Path) {
+        let text = fs::read_to_string(path).unwrap();
+        self.state.lock().unwrap().config = (path.to_path_buf(), text);
+    }
+
+    /// Load the configuration again, as `swaymsg reload` does: read the main
+    /// file again, drop the bindings added at runtime, go back to the default
+    /// mode and send the workspace event sway sends for a reload.
+    pub fn reload(&self) {
+        let mut state = self.state.lock().unwrap();
+        if !state.config.0.as_os_str().is_empty() {
+            state.config.1 = fs::read_to_string(&state.config.0).unwrap();
+        }
+        state.mode = String::from("default");
+        let event = r#"{"change": "reload", "old": null, "current": null}"#;
+        state.emit(WORKSPACE_EVENT, "workspace", event);
+    }
+
+    /// Wait until a client has subscribed to sway's `event` events.
+    pub fn wait_for_subscription(&self, event: &str) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let subscribed = self
+                .state
+                .lock()
+                .unwrap()
+                .subscribers
+                .iter()
+                .any(|(_, events)| events.iter().any(|e| e == event));
+            if subscribed {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "no client subscribed to {event} events"
+            );
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+
     /// Wait until a client has asked for the tree.
     pub fn wait_for_get_tree(&self) {
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -554,11 +584,16 @@ fn serve(
                 "[]".to_string()
             }
             GET_INPUTS => state.inputs.to_string(),
+            GET_VERSION => json!({
+                "major": 1, "minor": 11, "patch": 0, "human_readable": "1.11",
+                "loaded_config_file_name": state.config.0,
+            })
+            .to_string(),
+            GET_CONFIG => json!({"config": state.config.1}).to_string(),
             GET_OUTPUTS => {
                 state.output_requests += 1;
                 state.outputs.to_string()
             }
-            GET_CONFIG => json!({ "config": state.config }).to_string(),
             GET_BINDING_STATE => json!({ "name": state.mode }).to_string(),
             _ => "[]".to_string(),
         };
@@ -745,7 +780,7 @@ impl Daemon {
             keyfile,
             inputs,
             outputs,
-            "",
+            &[],
             None,
             None,
             Rules::default(),
@@ -761,7 +796,7 @@ impl Daemon {
             keyfile,
             INPUTS,
             OUTPUTS,
-            "",
+            &[],
             Some(ibus),
             None,
             Rules::default(),
@@ -781,7 +816,7 @@ impl Daemon {
             daemon: Some(xkb_rules),
             sway: Some(xkb_rules),
         };
-        Daemon::spawn(name, keyfile, inputs, OUTPUTS, "", None, Some(bus), rules)
+        Daemon::spawn(name, keyfile, inputs, OUTPUTS, &[], None, Some(bus), rules)
     }
 
     /// Like `start_with_inputs`, with sway naming the keymaps' layouts after
@@ -798,16 +833,18 @@ impl Daemon {
             daemon: None,
             sway: Some(sway_rules),
         };
-        Daemon::spawn(name, keyfile, inputs, OUTPUTS, "", None, None, rules)
+        Daemon::spawn(name, keyfile, inputs, OUTPUTS, &[], None, None, rules)
     }
 
-    /// Like `start_with_inputs`, with sway reporting `config` as the text
-    /// of its configuration file.
+    /// Like `start_with_inputs`, with sway having loaded `config`: files, by
+    /// path relative to the configuration directory, with their text. The
+    /// main file is `config`; GET_VERSION reports it as loaded and
+    /// GET_CONFIG sends its text.
     pub fn start_with_config(
         name: &str,
         keyfile: &str,
         inputs: &str,
-        config: &str,
+        config: &[(&str, &str)],
     ) -> (FakeSway, Daemon) {
         Daemon::spawn(
             name,
@@ -821,6 +858,12 @@ impl Daemon {
         )
     }
 
+    /// Write `text` to the sway configuration file `file`, relative to the
+    /// configuration directory; sway reads it at its next reload.
+    pub fn write_sway_config(&self, file: &str, text: &str) {
+        write_sway_config(&self.dir, file, text);
+    }
+
     // One argument per way a test can set the daemon up.
     #[allow(clippy::too_many_arguments)]
     fn spawn(
@@ -828,7 +871,7 @@ impl Daemon {
         keyfile: &str,
         inputs: &str,
         outputs: &str,
-        config: &str,
+        config: &[(&str, &str)],
         ibus: Option<Ibus>,
         session_bus: Option<&SessionBus>,
         rules: Rules,
@@ -853,7 +896,13 @@ impl Daemon {
         );
 
         let socket = dir.join("sway.sock");
-        let sway = FakeSway::start(&socket, inputs, outputs, config, rules.sway);
+        let sway = FakeSway::start(&socket, inputs, outputs, rules.sway);
+        if !config.is_empty() {
+            for (file, text) in config {
+                write_sway_config(&dir, file, text);
+            }
+            sway.load_config(&dir.join("sway/config"));
+        }
         let mut command = Command::new(env!("CARGO_BIN_EXE_regolith-inputd"));
         command
             .env("SWAYSOCK", &socket)
@@ -1130,6 +1179,14 @@ fn fake_ibus(
         // daemon stops only panels on its own display.
         .env("WAYLAND_DISPLAY", wayland_display);
     bus
+}
+
+/// Write a sway configuration file of a test, relative to its configuration
+/// directory, `sway` in the test's directory.
+fn write_sway_config(dir: &Path, file: &str, text: &str) {
+    let path = dir.join("sway").join(file);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, text).unwrap();
 }
 
 /// The Wayland display a test's daemon is told it runs on. No such display

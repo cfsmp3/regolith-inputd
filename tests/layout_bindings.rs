@@ -43,7 +43,7 @@ const DEFAULT_FALLBACK: &str = "bindcode --no-warn Mod4+52 'workspace z'; \
 
 fn start(name: &str, sources: &str) -> (FakeSway, Daemon) {
     let keyfile = format!("[org/gnome/desktop/input-sources]\nsources={sources}\n");
-    let (sway, daemon) = Daemon::start_with_config(name, &keyfile, INPUTS, CONFIG);
+    let (sway, daemon) = Daemon::start_with_config(name, &keyfile, INPUTS, &[("config", CONFIG)]);
     sway.wait_for_startup();
     sway.wait_for_subscribers(3);
     (sway, daemon)
