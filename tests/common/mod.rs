@@ -644,12 +644,16 @@ impl Daemon {
             .env("SWAYSOCK", &socket)
             .env("DBUS_SESSION_BUS_ADDRESS", bus_address)
             .env("HOME", &dir)
-            .env("XKB_CONFIG_ROOT", dir.join("xkb"))
             .env("GSETTINGS_BACKEND", "keyfile")
             .env("XDG_CONFIG_HOME", dir.join("config"))
             .env("IBUS_COMPONENT_PATH", dir.join("ibus"))
             .env("RUST_LOG", "info")
             .env_remove("DISPLAY");
+        // A test's own XKB rules description stands in for the system's. Without
+        // one, the system's XKB data stays in use: keymaps are compiled from it.
+        if xkb_rules.is_some() {
+            command.env("XKB_CONFIG_ROOT", dir.join("xkb"));
+        }
         let trawl_calls = Arc::new(Mutex::new(Vec::new()));
         let bus = match ibus {
             // Without a Wayland display the daemon starts no input method, so
