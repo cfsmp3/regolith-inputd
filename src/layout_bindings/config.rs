@@ -7,6 +7,7 @@
 //! sway-regolith's `set_from_resource` takes from the resource database. Only
 //! keyboard bindings of the top level and of `mode` blocks are kept.
 
+use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::env;
 use std::fs;
@@ -230,7 +231,7 @@ impl<'a> Reader<'a> {
         self.variables.retain(|(n, _)| *n != name);
         self.variables.push((name, value));
         // The longest name that matches wins, as in sway.
-        self.variables.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+        self.variables.sort_by_key(|v| Reverse(v.0.len()));
         true
     }
 
