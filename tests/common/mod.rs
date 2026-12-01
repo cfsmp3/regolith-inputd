@@ -685,6 +685,36 @@ const FAKE_IBUS: [(&str, &str); 4] = [
     ("ibus-x11", "echo \"xim $$ $*\" >>\"$D/ibus.log\"\n"),
 ];
 
+/// The system's XKB data.
+const SYSTEM_XKB: &str = "/usr/share/X11/xkb";
+
+/// Give the test's XKB root `root` the system's XKB data, except for the
+/// rules descriptions (`rules/*.xml`): libxkbcommon reads the same
+/// `XKB_CONFIG_ROOT` as the daemon, and compiles keymaps from it, while the
+/// rules description stays the test's own, or none.
+fn link_system_xkb(root: &Path) {
+    let system = Path::new(SYSTEM_XKB);
+    let Ok(entries) = fs::read_dir(system) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if name != "rules" {
+            let _ = std::os::unix::fs::symlink(entry.path(), root.join(&name));
+        }
+    }
+    let Ok(rules) = fs::read_dir(system.join("rules")) else {
+        return;
+    };
+    for entry in rules.flatten() {
+        let path = entry.path();
+        if path.extension().is_some_and(|e| e == "xml") {
+            continue;
+        }
+        let _ = std::os::unix::fs::symlink(&path, root.join("rules").join(entry.file_name()));
+    }
+}
+
 impl Daemon {
     /// Whether the daemon process is still running.
     pub fn is_running(&mut self) -> bool {
@@ -813,6 +843,7 @@ impl Daemon {
         if let Some(xml) = rules.daemon {
             fs::write(rules_dir.join("evdev.xml"), xml).unwrap();
         }
+        link_system_xkb(&dir.join("xkb"));
         // Without a bus of their own, daemons get one that doesn't exist, so
         // tests run from a desktop session leave its bus names alone. With
         // stand-in IBus programs, their private bus is the session bus.
