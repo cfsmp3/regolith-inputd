@@ -569,7 +569,7 @@ where
             None => {
                 self.variables.push((name, value));
                 self.variables
-                    .sort_by(|(a, _), (b, _)| b.len().cmp(&a.len()));
+                    .sort_by_key(|(name, _)| std::cmp::Reverse(name.len()));
             }
         }
     }
