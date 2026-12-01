@@ -102,10 +102,7 @@ fn follow_i3(tx: Sender<Msg>) {
         // On each connection (startup, or i3 back from a restart) the
         // configuration is read afresh.
         let _ = tx.send(Msg::Config);
-        loop {
-            let Ok((kind, payload)) = utils::receive_message(&mut events) else {
-                break;
-            };
+        while let Ok((kind, payload)) = utils::receive_message(&mut events) {
             let change = serde_json::from_slice::<Value>(&payload)
                 .ok()
                 .and_then(|v| v["change"].as_str().map(str::to_string))
