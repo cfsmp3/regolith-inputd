@@ -6,10 +6,10 @@
 
 use serde_json::{json, Value};
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command};
+use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -136,13 +136,13 @@ impl State {
 }
 
 impl FakeSway {
-    fn start(socket: &Path, inputs: &'static str) -> FakeSway {
+    fn start(socket: &Path, inputs: &str, outputs: &str) -> FakeSway {
         let listener = UnixListener::bind(socket).unwrap();
         let commands = Arc::new(Mutex::new(Vec::new()));
         let subscribed = Arc::new(Mutex::new(false));
         let state = Arc::new(Mutex::new(State {
             inputs: serde_json::from_str(inputs).unwrap(),
-            outputs: serde_json::from_str(OUTPUTS).unwrap(),
+            outputs: serde_json::from_str(outputs).unwrap(),
             subscribers: Vec::new(),
             tree_requests: 0,
             output_requests: 0,
@@ -201,6 +201,41 @@ impl FakeSway {
             .lock()
             .unwrap()
             .emit(WINDOW_EVENT, "window", &event);
+    }
+
+    /// Plug in `device` (its GET_INPUTS object): sway lists it and sends an
+    /// input event with change `added`.
+    pub fn add_input(&self, device: Value) {
+        let mut state = self.state.lock().unwrap();
+        state.inputs.as_array_mut().unwrap().push(device.clone());
+        let event = json!({"change": "added", "input": device}).to_string();
+        state.emit(INPUT_EVENT, "input", &event);
+    }
+
+    /// The commands sway got, each command of a command list on its own.
+    pub fn single_commands(&self) -> Vec<String> {
+        self.commands()
+            .iter()
+            .flat_map(|list| list.split("; ").map(String::from).collect::<Vec<_>>())
+            .collect()
+    }
+
+    /// Wait until sway has got `command`, alone or in a command list, after
+    /// the first `skip` messages. Returns whether it did within 10 s.
+    pub fn wait_for_command(&self, skip: usize, command: &str) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if self
+                .commands()
+                .iter()
+                .skip(skip)
+                .any(|list| list.split("; ").any(|c| c == command))
+            {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        false
     }
 
     /// The first keyboard's layouts and the index of the active one.
@@ -469,38 +504,83 @@ impl Daemon {
     }
 
     /// Like `start`, with sway reporting `inputs` (GET_INPUTS JSON).
-    pub fn start_with_inputs(
+    pub fn start_with_inputs(name: &str, keyfile: &str, inputs: &str) -> (FakeSway, Daemon) {
+        Daemon::start_with_devices(name, keyfile, inputs, OUTPUTS)
+    }
+
+    /// Like `start`, with sway reporting `inputs` (GET_INPUTS JSON) and
+    /// `outputs` (GET_OUTPUTS JSON).
+    pub fn start_with_devices(
         name: &str,
         keyfile: &str,
-        inputs: &'static str,
+        inputs: &str,
+        outputs: &str,
     ) -> (FakeSway, Daemon) {
-        Daemon::spawn(name, keyfile, inputs, None)
+        Daemon::spawn(name, keyfile, inputs, outputs, None, None, None)
     }
 
     /// Like `start`, in a Wayland session with stand-in IBus programs in
     /// `PATH` and a private bus for them, so that the session's own IBus,
     /// if any, is left alone.
     pub fn start_with_ibus(name: &str, keyfile: &str, ibus: Ibus) -> (FakeSway, Daemon) {
-        Daemon::spawn(name, keyfile, INPUTS, Some(ibus))
+        Daemon::spawn(name, keyfile, INPUTS, OUTPUTS, Some(ibus), None, None)
+    }
+
+    /// Like `start_with_inputs`, with the daemon on the session bus `bus`
+    /// and `xkb_rules` as the system's XKB rules description (evdev.xml).
+    pub fn start_on_bus(
+        name: &str,
+        keyfile: &str,
+        inputs: &'static str,
+        bus: &SessionBus,
+        xkb_rules: &str,
+    ) -> (FakeSway, Daemon) {
+        Daemon::spawn(
+            name,
+            keyfile,
+            inputs,
+            OUTPUTS,
+            None,
+            Some(bus),
+            Some(xkb_rules),
+        )
     }
 
     fn spawn(
         name: &str,
         keyfile: &str,
-        inputs: &'static str,
+        inputs: &str,
+        outputs: &str,
         ibus: Option<Ibus>,
+        session_bus: Option<&SessionBus>,
+        xkb_rules: Option<&str>,
     ) -> (FakeSway, Daemon) {
         let dir = std::env::temp_dir().join(format!("inputd-test-{}-{name}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let settings_dir = dir.join("config/glib-2.0/settings");
         fs::create_dir_all(&settings_dir).unwrap();
         fs::write(settings_dir.join("keyfile"), keyfile).unwrap();
+        let rules_dir = dir.join("xkb/rules");
+        fs::create_dir_all(&rules_dir).unwrap();
+        if let Some(xml) = xkb_rules {
+            fs::write(rules_dir.join("evdev.xml"), xml).unwrap();
+        }
+        // Without a bus of their own, daemons get one that doesn't exist, so
+        // tests run from a desktop session leave its bus names alone. With
+        // stand-in IBus programs, their private bus is the session bus.
+        let bus_address = session_bus.map_or_else(
+            || format!("unix:path={}", dir.join("no-bus").display()),
+            |b| b.address.clone(),
+        );
 
         let socket = dir.join("sway.sock");
-        let sway = FakeSway::start(&socket, inputs);
+        let sway = FakeSway::start(&socket, inputs, outputs);
         let mut command = Command::new(env!("CARGO_BIN_EXE_regolith-inputd"));
         command
             .env("SWAYSOCK", &socket)
+            .env("DBUS_SESSION_BUS_ADDRESS", bus_address)
+            .env("HOME", &dir)
+            .env("XKB_CONFIG_ROOT", dir.join("xkb"))
             .env("GSETTINGS_BACKEND", "keyfile")
             .env("XDG_CONFIG_HOME", dir.join("config"))
             .env("IBUS_COMPONENT_PATH", dir.join("ibus"))
@@ -660,7 +740,6 @@ fn fake_ibus(
     trawl_calls: &Arc<Mutex<Vec<String>>>,
     command: &mut Command,
 ) -> Child {
-    use std::io::BufRead;
     use std::os::unix::fs::PermissionsExt;
 
     let bin = dir.join("ibus-bin");
@@ -851,6 +930,38 @@ fn fake_trawld(address: &str, trawl: Trawl, calls: Arc<Mutex<Vec<String>>>) {
             .unwrap();
     });
     started.recv().expect("the stand-in trawld did not start");
+}
+
+/// A private D-Bus session bus, stopped when dropped.
+pub struct SessionBus {
+    child: Child,
+    pub address: String,
+}
+
+impl SessionBus {
+    pub fn start() -> SessionBus {
+        let mut child = Command::new("dbus-daemon")
+            .args(["--session", "--nofork", "--nopidfile", "--print-address=1"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("dbus-daemon runs");
+        let mut address = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut address)
+            .unwrap();
+        assert!(!address.trim().is_empty(), "dbus-daemon printed no address");
+        SessionBus {
+            child,
+            address: address.trim().to_string(),
+        }
+    }
+}
+
+impl Drop for SessionBus {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
 }
 
 /// Whether the installed GSettings schema `schema` has `key`. Keys are added
