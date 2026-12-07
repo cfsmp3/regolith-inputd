@@ -1,0 +1,16 @@
+<engines>
+  <engine>
+    <name>cangjie</name>
+    <longname>Cangjie</longname>
+    <description>Cangjie Input Method</description>
+    <language>zh_HK</language>
+    <layout>us</layout>
+    <symbol>倉頡</symbol>
+    <icon>/usr/share/icons/hicolor/16x16/intl/cangjie.png</icon>
+    <license>GPLv3+</license>
+    <author>The IBus Cangjie authors</author>
+    <setup>/usr/bin/ibus-setup-cangjie cangjie</setup>
+    <rank>0</rank>
+    <icon_prop_key>InputMode</icon_prop_key>
+  </engine>
+</engines>

@@ -19,7 +19,6 @@ mod utils;
 /// from the same rules descriptions.
 #[doc(hidden)]
 pub mod xkb_rules;
-mod xml;
 
 use a11y::A11yKeyboardHandler;
 use cursor::CursorHandler;
