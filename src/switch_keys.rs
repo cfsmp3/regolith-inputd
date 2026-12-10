@@ -78,29 +78,16 @@ fn modifier_mask(combo: &str) -> u32 {
 /// The order sway's combinations name their modifiers in, once normalized.
 const MODIFIERS: [&str; 7] = ["Shift", "Control", "Mod1", "Mod2", "Mod3", "Mod4", "Mod5"];
 
-/// Keysym names that are another name of a keysym, with that name.
-const ALIASES: [(&str, &str); 8] = [
-    ("quoteright", "apostrophe"),
-    ("quoteleft", "grave"),
-    ("guillemetleft", "guillemotleft"),
-    ("guillemetright", "guillemotright"),
-    ("ordmasculine", "masculine"),
-    ("ooblique", "oslash"),
-    ("prior", "page_up"),
-    ("next", "page_down"),
-];
-
 /// The name a key is bound by. The key must be a keysym name as GTK 3
 /// knows it, in its case: `K` and `BackSpace` are keys, `SPACE` and
 /// `backspace` are not, nor is a keysym spelled by its value, as these
-/// don't parse in the X11 session. Once valid, the name is in lower case,
-/// as sway looks key names up without regard to case and GTK takes an
-/// accelerator's key in lower case, and an alias is the name it stands for:
-/// `K` and `k` are one key. `None` for a key GTK 3 doesn't take.
+/// don't parse in the X11 session. Once valid, it is the keysym's main
+/// name in lower case, as sway looks key names up without regard to case
+/// and GTK takes an accelerator's key in lower case: `K` and `k` are one
+/// key, and so are `quoteright` and `apostrophe`. `None` for a key GTK 3
+/// doesn't take.
 fn key_name(key: &str) -> Option<String> {
-    let key = keysym_name(key)?.to_ascii_lowercase();
-    let name = ALIASES.iter().find(|(alias, _)| *alias == key);
-    Some(name.map_or(key, |(_, name)| name.to_string()))
+    Some(keysym_name(key)?.to_ascii_lowercase())
 }
 
 /// A switch shortcut's combination, normalized: its modifiers in one order
