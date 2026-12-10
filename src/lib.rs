@@ -1,10 +1,12 @@
 mod a11y;
 mod cursor;
+mod ibus_engines;
 mod input_method;
 mod input_sources;
 mod keyboard;
 mod mouse;
 mod quoting;
+mod shell;
 mod shortcuts;
 pub mod source_switching;
 mod sources_service;

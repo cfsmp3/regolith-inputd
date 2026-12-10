@@ -1,9 +1,13 @@
+use crate::ibus_engines;
+pub use crate::ibus_engines::EngineLabel;
+pub(crate) use crate::ibus_engines::DEFAULT_LAYOUT;
 use crate::input_method::InputMethod;
 use crate::quoting::{sway_argument, Unquotable};
 use crate::xkb_rules::XkbRules;
 use crate::InputHandler;
-use gio::{prelude::SettingsExtManual, Settings};
-use log::{info, warn};
+use gio::prelude::{SettingsExt, SettingsExtManual};
+use gio::Settings;
+use log::{error, info, warn};
 use std::collections::HashMap;
 use std::env;
 use std::error::Error;
@@ -12,37 +16,16 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 use swayipc::Connection as SwayConnection;
 
-/// The layout GNOME applies when no source is usable, and the one IBus
-/// gives an engine whose description has none.
-pub(crate) const DEFAULT_LAYOUT: &str = "us";
-
 /// The XKB protocol allows no more than four layouts in one keymap. GNOME
 /// splits the usable sources into groups that fit, and keeps the locale's
 /// layout in every keymap, so a group it isn't in holds at most three.
 pub const MAX_LAYOUTS_PER_GROUP: usize = 4;
 
-/// An IBus engine's own label data, from its installed description.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct EngineLabel {
-    pub symbol: String,
-    pub language: String,
-    pub longname: String,
-}
-
-/// An IBus engine's installed description: the layout and variant it falls
-/// back to, and its own label data.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct EngineDesc {
-    pub layout: String,
-    pub variant: String,
-    pub label: EngineLabel,
-}
-
 /// A source of the effective source list: its identity in the `sources`
 /// setting and its position there, the XKB layout and variant it applies,
 /// for an IBus source its engine and the engine's label data, and the
 /// keymap group it is in with its index there.
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EffectiveSource {
     pub source: (String, String),
     pub position: u32,
@@ -178,20 +161,20 @@ fn language_names(json: &str) -> HashMap<String, String> {
 
 /// The sources in effect, in list order, as in GNOME Shell: an xkb source
 /// applies its own layout (`layout+variant`), an IBus engine the layout and
-/// variant of its installed description. Sources the XKB rules don't
-/// describe (a typo'd layout, a variant a newer xkeyboard-config removed)
-/// are left out, with a warning, and the rest still apply; without any
-/// rules description to check against, every xkb source is kept. IBus
-/// engines with no installed description are left out with a warning too,
-/// as are sources whose layout or variant sway can't receive intact, and
-/// sources of any other type are ignored.
+/// variant of its description (see [`ibus_engines::installed`]). Sources
+/// the XKB rules don't describe (a typo'd layout, a variant a newer
+/// xkeyboard-config removed) are left out, with a warning, and the rest
+/// still apply; without any rules description to check against, every xkb
+/// source is kept. IBus engines with no description are left out with a
+/// warning too, as are sources whose layout or variant sway can't receive
+/// intact, and sources of any other type are ignored.
 ///
 /// The sources left are split into keymap groups of at most
 /// `MAX_LAYOUTS_PER_GROUP`, with one slot short of that kept free in every
 /// group the locale's layout isn't in (it is appended to the keymap
 /// itself).
 pub fn effective_sources(sources: Vec<(String, String)>, rules: &XkbRules) -> Vec<EffectiveSource> {
-    let mut engines: Option<HashMap<String, EngineDesc>> = None;
+    let mut engines = None;
     let mut effective = Vec::new();
     for (position, (kind, id)) in (0..).zip(sources) {
         let ((layout, variant), engine, label) = match kind.as_str() {
@@ -206,7 +189,7 @@ pub fn effective_sources(sources: Vec<(String, String)>, rules: &XkbRules) -> Ve
                 }
                 ((layout, variant), None, None)
             }
-            "ibus" => match engines.get_or_insert_with(ibus_engines).get(&id) {
+            "ibus" => match engines.get_or_insert_with(ibus_engines::installed).get(&id) {
                 Some(desc) => (
                     (desc.layout.clone(), desc.variant.clone()),
                     Some(id.clone()),
@@ -325,60 +308,7 @@ pub fn group_layout_names(
         .collect()
 }
 
-/// The installed IBus engine descriptions, by engine name. They are read
-/// from IBus's component directories (`$IBUS_COMPONENT_PATH`, else
-/// `/usr/share/ibus/component`).
-pub(crate) fn ibus_engines() -> HashMap<String, EngineDesc> {
-    let dirs: Vec<PathBuf> = match env::var("IBUS_COMPONENT_PATH") {
-        Ok(path) => env::split_paths(&path).collect(),
-        Err(_) => vec![PathBuf::from("/usr/share/ibus/component")],
-    };
-    let mut engines = HashMap::new();
-    for dir in dirs {
-        let Ok(entries) = fs::read_dir(&dir) else {
-            continue;
-        };
-        for path in entries.flatten().map(|e| e.path()) {
-            if path.extension().map_or(true, |e| e != "xml") {
-                continue;
-            }
-            if let Ok(xml) = fs::read_to_string(&path) {
-                engines.extend(parse_engines(&xml));
-            }
-        }
-    }
-    engines
-}
-
-/// The `<engine>` elements of an IBus component description.
-fn parse_engines(xml: &str) -> Vec<(String, EngineDesc)> {
-    let text = strip_comments(xml);
-    let mut engines = Vec::new();
-    for block in text.split("<engine>").skip(1) {
-        let block = block.split("</engine>").next().unwrap_or_default();
-        let Some(name) = element(block, "name") else {
-            continue;
-        };
-        let layout = element(block, "layout")
-            .filter(|l| !l.is_empty() && l != "default")
-            .unwrap_or_else(|| String::from(DEFAULT_LAYOUT));
-        let variant = element(block, "layout_variant").unwrap_or_default();
-        let label = EngineLabel {
-            symbol: element(block, "symbol").unwrap_or_default(),
-            language: element(block, "language").unwrap_or_default(),
-            longname: element(block, "longname").unwrap_or_default(),
-        };
-        engines.push((
-            name,
-            EngineDesc {
-                layout,
-                variant,
-                label,
-            },
-        ));
-    }
-    engines
-}
+// The XKB rules description (see `crate::xkb_rules`) is read with these.
 
 /// `xml` without its comments.
 pub(crate) fn strip_comments(xml: &str) -> String {
@@ -464,15 +394,24 @@ pub struct InputSourcesHandler {
     settings: Settings,
     sway_connection: SwayConnection,
     input_method: InputMethod,
+    /// The `sources` value last applied, and what it gave.
+    applied: (Vec<(String, String)>, Vec<EffectiveSource>),
+    /// New engine lists from IBus, until the handler follows them.
+    engine_lists: Option<glib::Receiver<()>>,
 }
 impl InputSourcesHandler {
     pub fn new() -> InputSourcesHandler {
         let settings = Settings::new("org.gnome.desktop.input-sources");
         let sway_connection = SwayConnection::new().unwrap();
+        // Watch before the first list is applied: an engine list IBus
+        // reports from now on is followed.
+        let engine_lists = Some(ibus_engines::watch());
         InputSourcesHandler {
             settings,
             sway_connection,
             input_method: InputMethod::start(),
+            applied: Default::default(),
+            engine_lists,
         }
     }
 
@@ -483,12 +422,27 @@ impl InputSourcesHandler {
         let sources: Vec<(String, String)> = self.settings().get("sources");
         if sources.is_empty() {
             info!("No input sources set in GNOME, keeping sway's keyboard layout");
+            self.applied = Default::default();
             self.input_method.set_sources(Vec::new());
             return Ok(());
         }
-        self.input_method
-            .set_sources(effective_sources(sources, &XkbRules::load()));
+        let effective = effective_sources(sources.clone(), &XkbRules::load());
+        self.applied = (sources, effective.clone());
+        self.input_method.set_sources(effective);
         Ok(())
+    }
+
+    /// IBus reported a new engine list: have the input method follow the
+    /// sources again if it changes which of the applied ones count or what
+    /// they apply. (The switcher follows it on its own, and a change of the
+    /// setting itself is applied when its own notification arrives.)
+    fn follow_engine_list(&mut self) -> Result<(), Box<dyn Error>> {
+        let (sources, effective) = &self.applied;
+        if effective_sources(sources.clone(), &XkbRules::load()) == *effective {
+            return Ok(());
+        }
+        info!("IBus's engines change the input sources, applying them again");
+        self.apply_input_sources()
     }
 
     /// Apply GNOME's XKB options (compose key, alternate characters key and
@@ -557,14 +511,32 @@ impl InputHandler for InputSourcesHandler {
     fn sway_connection(&mut self) -> &mut swayipc::Connection {
         &mut self.sway_connection
     }
+    fn monitor_gsettings_change(&mut self)
+    where
+        Self: 'static,
+    {
+        let ptr: *mut Self = self;
+        self.settings().connect_changed(None, move |_, key| unsafe {
+            if let Err(e) = (*ptr).apply_changes_sync(key) {
+                error!("{e}");
+            }
+        });
+        if let Some(engine_lists) = self.engine_lists.take() {
+            engine_lists.attach(None, move |()| {
+                if let Err(e) = unsafe { (*ptr).follow_engine_list() } {
+                    error!("{e}");
+                }
+                glib::Continue(true)
+            });
+        }
+    }
 }
 unsafe impl Send for InputSourcesHandler {}
 
 #[cfg(test)]
 mod tests {
     use super::{
-        effective_sources, element, language_names, layout_for_locale, parse_engines,
-        xkb_options_command, EngineDesc, EngineLabel,
+        effective_sources, element, language_names, layout_for_locale, xkb_options_command,
     };
     use crate::xkb_rules::XkbRules;
 
@@ -777,46 +749,6 @@ mod tests {
         // sources; the us source fills the slot the group kept free for it,
         // and the fifth source starts the next group.
         assert_eq!(groups, vec![(0, 0), (0, 1), (0, 2), (0, 3), (1, 0)]);
-    }
-
-    #[test]
-    fn ibus_engine_descriptions_are_parsed() {
-        let xml = "<component><name>c</name><!-- <engine><name>x</name></engine> -->\
-            <engines><engine><name>xkb:jp::jpn</name><layout>jp</layout></engine>\
-            <engine><name>e</name><layout_variant>dvorak</layout_variant>\
-            <language>ja</language><longname>Anthy</longname><symbol>\u{3042}</symbol>\
-            </engine>\
-            </engines></component>";
-        let engines = parse_engines(xml);
-        assert_eq!(
-            engines,
-            vec![
-                (
-                    "xkb:jp::jpn".into(),
-                    EngineDesc {
-                        layout: "jp".into(),
-                        variant: "".into(),
-                        label: EngineLabel {
-                            symbol: "".into(),
-                            language: "".into(),
-                            longname: "".into(),
-                        },
-                    },
-                ),
-                (
-                    "e".into(),
-                    EngineDesc {
-                        layout: "us".into(),
-                        variant: "dvorak".into(),
-                        label: EngineLabel {
-                            symbol: "\u{3042}".into(),
-                            language: "ja".into(),
-                            longname: "Anthy".into(),
-                        },
-                    },
-                ),
-            ]
-        );
     }
 
     #[test]
