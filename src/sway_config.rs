@@ -1,24 +1,22 @@
 //! Reads the key bindings sway's own configuration declares in the default
 //! mode, so that GNOME shortcuts can leave those combinations alone.
 //!
-//! sway cannot list the bindings it holds, so the configuration is read the
-//! way sway reads it: from the main file sway reports as loaded (its text as
-//! sway loaded it), following `include` lines, `set` and `set_from_resource`
-//! variables, `mode` blocks and `unbindsym` lines. `include` paths are
-//! expanded with sway's own environment and the C library's glob(3), as
-//! sway's wordexp(3) expands them. Bindings by key code (`bindcode`,
-//! `--to-code`), per-device bindings and mouse bindings are not read: they
-//! are never the same binding as a shortcut.
+//! sway's IPC cannot list the bindings it holds: GET_CONFIG returns only the
+//! main file, as written, and Regolith's main file binds no key itself; its
+//! bindings come from `include`d partials, with keys and modifiers taken from
+//! `set_from_resource` variables. So only the commands that decide which
+//! keys the default mode binds are read: `include` (expanded by wordexp(3),
+//! as sway expands it), `set`, `set_from_resource`, `mode` and
+//! `bindsym`/`unbindsym`. Everything else is skipped. Bindings by key code
+//! (`bindcode`, `--to-code`), per-device bindings and mouse bindings are not
+//! read: they are never the same binding as a shortcut.
 
 use gio::{prelude::*, BusType, Cancellable, DBusCallFlags};
 use log::{debug, info};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
-use std::ffi::{CStr, CString, OsStr};
+use std::ffi::{CStr, CString};
 use std::fs;
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::io::AsRawFd;
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use swayipc::Connection as SwayConnection;
 
@@ -43,9 +41,6 @@ fn keysym(name: &str) -> Option<u32> {
 
 /// sway's default mode, the one shortcuts are bound in.
 const DEFAULT_MODE: &str = "default";
-
-/// The whitespace sway splits commands on.
-const WHITESPACE: &[char] = &[' ', '\t', '\n', '\r', '\x0b', '\x0c'];
 
 /// sway's modifier names, matched case-insensitively, with their masks.
 const MODIFIERS: [(&str, u32); 11] = [
@@ -97,7 +92,7 @@ impl BindingId {
                 .find(|(name, _)| name.eq_ignore_ascii_case(part))
             {
                 id.modifiers |= mask;
-            } else if is_mouse_button(part) {
+            } else if part.starts_with("BTN_") || part.starts_with("button") {
                 return None;
             } else {
                 id.keys.push(keysym(part)?);
@@ -137,14 +132,6 @@ impl BindingId {
     }
 }
 
-/// Whether sway reads a key name in a `bindsym` as a mouse button.
-fn is_mouse_button(name: &str) -> bool {
-    name.starts_with("BTN_")
-        || name
-            .strip_prefix("button")
-            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-}
-
 /// The default-mode key bindings of the configuration sway has loaded.
 pub fn loaded_bindings(sway: &mut SwayConnection) -> Result<BTreeSet<BindingId>, Box<dyn Error>> {
     let path = PathBuf::from(sway.get_version()?.loaded_config_file_name);
@@ -156,13 +143,7 @@ pub fn loaded_bindings(sway: &mut SwayConnection) -> Result<BTreeSet<BindingId>,
             fs::read_to_string(&path)?
         }
     };
-    // sway expanded `include` paths with its own environment.
-    let environment = sway_environment();
-    let env = |name: &str| match &environment {
-        Some(environment) => environment.get(name).cloned(),
-        None => std::env::var(name).ok(),
-    };
-    let mut reader = Reader::new(trawl_resource, env);
+    let mut reader = Reader::new(trawl_resource);
     reader.read_main(&path, &text);
     info!(
         "sway's configuration {path:?} binds {} combinations in the default mode",
@@ -171,61 +152,7 @@ pub fn loaded_bindings(sway: &mut SwayConnection) -> Result<BTreeSet<BindingId>,
     Ok(reader.bindings)
 }
 
-/// The environment sway started with, read from `/proc` for the process at
-/// the other end of sway's IPC socket. `None` when it cannot be read; the
-/// daemon's own environment stands in for it then.
-fn sway_environment() -> Option<HashMap<String, String>> {
-    let stream: UnixStream = match SwayConnection::new() {
-        Ok(connection) => connection.into(),
-        Err(e) => {
-            debug!("Cannot connect to sway to find its process: {e}");
-            return None;
-        }
-    };
-    let mut credentials = libc::ucred {
-        pid: 0,
-        uid: 0,
-        gid: 0,
-    };
-    let mut length = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-    // SAFETY: `credentials` and `length` are valid for writes of the sizes
-    // given, and the descriptor stays open for the call.
-    let status = unsafe {
-        libc::getsockopt(
-            stream.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_PEERCRED,
-            (&mut credentials as *mut libc::ucred).cast(),
-            &mut length,
-        )
-    };
-    if status != 0 || credentials.pid <= 0 {
-        debug!(
-            "Cannot find sway's process: {}",
-            std::io::Error::last_os_error()
-        );
-        return None;
-    }
-    let path = format!("/proc/{}/environ", credentials.pid);
-    match fs::read(&path) {
-        Ok(environ) => Some(
-            environ
-                .split(|&b| b == 0)
-                .filter_map(|entry| {
-                    let entry = std::str::from_utf8(entry).ok()?;
-                    let (name, value) = entry.split_once('=')?;
-                    Some((name.to_string(), value.to_string()))
-                })
-                .collect(),
-        ),
-        Err(e) => {
-            debug!("Cannot read sway's environment from {path}: {e}");
-            None
-        }
-    }
-}
-
-/// Asks the session's resource service for `name`, as sway's
+/// Asks the session's resource service for `name`, as sway-regolith's
 /// `set_from_resource` does. `None` when it does not answer or the resource
 /// is unset (it answers an empty value).
 fn trawl_resource(name: &str) -> Option<String> {
@@ -254,24 +181,23 @@ fn trawl_resource(name: &str) -> Option<String> {
     }
 }
 
-/// Splits a command into arguments as sway does: on whitespace outside
-/// quotes and criteria brackets, keeping quotes and escapes.
+/// Splits a line into arguments on whitespace outside quotes and criteria
+/// brackets, keeping the quotes, as sway does.
 fn split_args(line: &str) -> Vec<String> {
     let mut args = Vec::new();
     let mut current = String::new();
-    let (mut in_string, mut in_char, mut in_brackets, mut escaped) = (false, false, false, false);
+    let mut quote = None;
+    let mut brackets = false;
+    let mut escaped = false;
     for c in line.chars() {
-        match c {
-            '"' if !in_char && !escaped => in_string = !in_string,
-            '\'' if !in_string && !escaped => in_char = !in_char,
-            '[' if !in_string && !in_char && !in_brackets && !escaped => in_brackets = true,
-            ']' if !in_string && !in_char && in_brackets && !escaped => in_brackets = false,
-            '\\' => {
-                escaped = !escaped;
-                current.push(c);
-                continue;
-            }
-            c if WHITESPACE.contains(&c) && !in_string && !in_char && !in_brackets && !escaped => {
+        match (c, quote) {
+            _ if escaped => escaped = false,
+            ('\\', _) => escaped = true,
+            ('"' | '\'', None) if !brackets => quote = Some(c),
+            (c, Some(q)) if c == q => quote = None,
+            ('[', None) => brackets = true,
+            (']', None) => brackets = false,
+            (c, None) if c.is_whitespace() && !brackets => {
                 if !current.is_empty() {
                     args.push(std::mem::take(&mut current));
                 }
@@ -279,7 +205,6 @@ fn split_args(line: &str) -> Vec<String> {
             }
             _ => (),
         }
-        escaped = false;
         current.push(c);
     }
     if !current.is_empty() {
@@ -288,134 +213,37 @@ fn split_args(line: &str) -> Vec<String> {
     args
 }
 
-/// Removes the quote characters that are not escaped, as sway does for most
-/// commands' arguments.
-fn strip_quotes(arg: &str) -> String {
-    let mut stripped = String::with_capacity(arg.len());
-    let (mut in_string, mut in_char, mut escaped) = (false, false, false);
-    for c in arg.chars() {
-        match c {
-            '\'' if !in_string && !escaped => in_char = !in_char,
-            '"' if !in_char && !escaped => in_string = !in_string,
-            '\\' => {
-                escaped = !escaped;
-                stripped.push(c);
-            }
-            _ => {
-                escaped = false;
-                stripped.push(c);
-            }
+/// An argument without the quotes around it.
+fn unquote(arg: &str) -> &str {
+    for q in ['"', '\''] {
+        if let Some(inner) = arg.strip_prefix(q).and_then(|a| a.strip_suffix(q)) {
+            return inner;
         }
     }
-    stripped
+    arg
 }
 
-/// Resolves backslash escapes in an argument as sway's `unescape_string`
-/// does. Only the C escapes it knows are replaced; any other backslash stays
-/// where it is, so that `include` hands `escaped\ name.conf` to wordexp(3)
-/// as one word.
-fn unescape(arg: &str) -> String {
-    let bytes = arg.as_bytes();
-    // `None` for a byte sway blanks out and then drops.
-    let mut out: Vec<Option<u8>> = bytes.iter().copied().map(Some).collect();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] != b'\\' {
-            i += 1;
-            continue;
-        }
-        i += 1;
-        let Some(&next) = bytes.get(i) else { break };
-        let replacement = match next {
-            // The argument ends at the first byte blanked out so far.
-            b'0' => {
-                out[i - 1] = None;
-                out.truncate(out.iter().position(Option::is_none).unwrap_or(out.len()));
-                break;
-            }
-            b'a' => Some(0x07),
-            b'b' => Some(0x08),
-            b'f' => Some(0x0c),
-            b'n' => Some(b'\n'),
-            b'r' => Some(b'\r'),
-            b't' => Some(b'\t'),
-            b'v' => Some(0x0b),
-            b'\\' => Some(b'\\'),
-            b'\'' | b'"' | b'?' => Some(next),
-            b'x' => {
-                // sway reads up to two decimal digits, as hex digits.
-                let digit = |at: usize| {
-                    bytes
-                        .get(at)
-                        .filter(|b| b.is_ascii_digit())
-                        .map(|b| b - b'0')
-                };
-                let mut value = 0_u8;
-                let mut digits = 0;
-                if let Some(high) = digit(i + 1) {
-                    value = high;
-                    digits = 1;
-                    if let Some(low) = digit(i + 2) {
-                        value = value * 0x10 + low;
-                        digits = 2;
-                    }
-                }
-                out[i - 1] = (value != 0).then_some(value);
-                out[i..=i + digits].fill(None);
-                if digits > 0 {
-                    // sway's loop stops at the digit it blanked out.
-                    break;
-                }
-                i += 1;
-                continue;
-            }
-            // Not an escape sway knows: both bytes stay.
-            _ => None,
-        };
-        if let Some(byte) = replacement {
-            out[i - 1] = Some(byte);
-            out[i] = None;
-        }
-        i += 1;
-    }
-    let bytes: Vec<u8> = out.into_iter().flatten().collect();
-    String::from_utf8_lossy(&bytes).into_owned()
-}
-
-/// A configuration being read, with what sway would have set up so far.
-struct Reader<R, E> {
+/// A configuration being read, as far as its default-mode bindings go.
+struct Reader<R> {
     /// `set` variables, names with their `$`, longest name first: sway
     /// replaces the longest variable name that matches.
     variables: Vec<(String, String)>,
     /// Every file read so far: sway reads a file at most once per load.
     chain: Vec<PathBuf>,
-    /// The mode top-level bindings go to.
-    current_mode: String,
-    modes: BTreeSet<String>,
     /// The default mode's keysym bindings.
     bindings: BTreeSet<BindingId>,
-    /// Answers `set_from_resource` lookups.
+    /// Answers `set_from_resource` lookups, each resource once per read.
     resource: R,
-    /// Answers environment variable lookups for `include` paths.
-    env: E,
-    /// Resources already looked up during this read.
     resources: BTreeMap<String, Option<String>>,
 }
 
-impl<R, E> Reader<R, E>
-where
-    R: FnMut(&str) -> Option<String>,
-    E: Fn(&str) -> Option<String>,
-{
-    fn new(resource: R, env: E) -> Self {
+impl<R: FnMut(&str) -> Option<String>> Reader<R> {
+    fn new(resource: R) -> Self {
         Reader {
             variables: Vec::new(),
             chain: Vec::new(),
-            current_mode: DEFAULT_MODE.to_string(),
-            modes: BTreeSet::from([DEFAULT_MODE.to_string()]),
             bindings: BTreeSet::new(),
             resource,
-            env,
             resources: BTreeMap::new(),
         }
     }
@@ -427,13 +255,13 @@ where
         self.read(path, text);
     }
 
-    /// Reads a configuration file's lines as sway does: joining lines that
-    /// end in a backslash, skipping comments, and prefixing the lines inside
-    /// a `{ }` block with the block's opening.
+    /// Reads a file's lines as sway does: joining lines that end in a
+    /// backslash, skipping comments, and prefixing the lines inside a
+    /// `{ }` block (`mode "resize" {`) with the block's opening.
     fn read(&mut self, path: &Path, text: &str) {
         let dir = path.parent().unwrap_or(Path::new("/")).to_path_buf();
         let mut blocks: Vec<String> = Vec::new();
-        let mut lines = text.lines();
+        let mut lines = text.lines().peekable();
         while let Some(first) = lines.next() {
             let mut line = first.to_string();
             while line.ends_with('\\') {
@@ -441,133 +269,96 @@ where
                 line.pop();
                 line.push_str(next);
             }
-            let line = line.trim_matches(WHITESPACE);
+            let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
             // An opening brace alone on the next line belongs to this one.
-            let mut brace = false;
-            if !line.ends_with(['{', '}']) {
-                let mut ahead = lines.clone();
-                if let Some(next) = ahead.find(|l| !l.trim_matches(WHITESPACE).is_empty()) {
-                    if next.trim_matches(WHITESPACE) == "{" {
-                        lines = ahead;
-                        brace = true;
-                    }
-                }
+            let brace =
+                !line.ends_with(['{', '}']) && lines.peek().is_some_and(|next| next.trim() == "{");
+            if brace {
+                lines.next();
             }
-            let expanded = match blocks.first() {
-                Some(block) => format!("{block} {line}"),
-                None => line.to_string(),
-            } + if brace { " {" } else { "" };
-            let args = split_args(&expanded);
+            let mut args = split_args(line);
+            if brace {
+                args.push("{".into());
+            }
             match args.last().map(String::as_str) {
-                None => continue,
-                Some("{") if args.len() > 1 => {
-                    blocks.insert(0, args[..args.len() - 1].join(" "));
+                Some("{") => {
+                    args.pop();
+                    blocks.push(args.join(" "));
                     continue;
                 }
                 Some("}") => {
-                    if !blocks.is_empty() {
-                        blocks.remove(0);
-                    }
+                    blocks.pop();
                     continue;
                 }
                 _ => (),
             }
-            self.command(&dir, args);
+            let mut full = split_args(&blocks.join(" "));
+            full.extend(args);
+            self.command(&dir, full);
         }
     }
 
     /// Runs one configuration command, as far as bindings are concerned.
-    fn command(&mut self, dir: &Path, mut args: Vec<String>) {
-        let name = args[0].clone();
-        let is_set = matches!(name.as_str(), "set" | "set_from_resource");
-        if !is_set && !matches!(name.as_str(), "include" | "bindsym" | "unbindsym" | "mode") {
-            return;
-        }
-        // The variable a `set` defines is not replaced: sway escapes it.
-        if is_set && args.len() > 1 && args[1].starts_with('$') {
-            args[1].insert(0, '$');
-        }
-        let mut args = split_args(&self.replace_variables(&args.join(" ")));
-        // sway keeps the quotes of `set`, `set_from_resource`, `mode` and
-        // `bindsym` arguments, and leaves the variable a `set` defines as it
-        // is.
-        let keep_quotes = is_set || matches!(name.as_str(), "mode" | "bindsym");
-        for arg in args.iter_mut().skip(if is_set { 2 } else { 1 }) {
-            // Only an argument that starts with a quote loses its quotes.
-            if !keep_quotes && arg.starts_with(['"', '\'']) {
-                *arg = strip_quotes(arg);
+    fn command(&mut self, dir: &Path, args: Vec<String>) {
+        // In a mode block, or a one-line `mode <name> <command>`: variables
+        // are global, bindings belong to that mode.
+        let (mode, args) = match args.first().map(String::as_str) {
+            Some("mode") => {
+                let rest = args.iter().skip(1).skip_while(|a| *a == "--pango_markup");
+                let mut rest: Vec<String> = rest.cloned().collect();
+                if rest.len() < 2 {
+                    // `mode <name>` alone: sway runs it after loading.
+                    return;
+                }
+                (unquote(&rest.remove(0)).to_string(), rest)
             }
-            *arg = unescape(arg);
-        }
-        let args = &args[1..];
-        match name.as_str() {
-            "set" if args.len() >= 2 => self.set(&args[0], args[1..].join(" ")),
-            "set_from_resource" if args.len() >= 2 => {
-                let value = self.lookup(&args[1]);
-                self.set(&args[0], value.unwrap_or_else(|| args[2..].join(" ")));
-            }
-            "include" if !args.is_empty() => self.include(dir, &args.join(" ")),
-            "bindsym" | "unbindsym" => {
-                let mode = self.current_mode.clone();
-                self.bind(&mode, &name, args);
-            }
-            "mode" => self.mode(args),
-            _ => (),
-        }
-    }
-
-    /// `mode [--pango_markup] <name> [bindsym|unbindsym|set ...]`: a binding
-    /// in that mode, a variable (sway's variables are global, wherever they
-    /// are set), or, alone, a switch to that mode for the lines that follow.
-    fn mode(&mut self, mut args: &[String]) {
-        if args.first().map(String::as_str) == Some("--pango_markup") {
-            args = &args[1..];
-        }
+            _ => (DEFAULT_MODE.to_string(), args),
+        };
         let Some((name, rest)) = args.split_first() else {
             return;
         };
-        let name = strip_quotes(name);
-        if rest.is_empty() {
-            if self.modes.contains(&name) {
-                self.current_mode = name;
+        match name.as_str() {
+            // The variable a `set` defines is not replaced.
+            "set" | "set_from_resource" if rest.len() >= 2 => {
+                let value = self.replace_variables(&rest[1..].join(" "));
+                let mut value_args = split_args(&value);
+                if name == "set_from_resource" && !value_args.is_empty() {
+                    let resource = value_args.remove(0);
+                    if let Some(found) = self.lookup(&resource) {
+                        value_args = vec![found];
+                    }
+                }
+                self.set(&rest[0], value_args.join(" "));
             }
-            return;
-        }
-        self.modes.insert(name.clone());
-        match rest.split_first().map(|(c, a)| (c.as_str(), a)) {
-            Some((command @ ("bindsym" | "unbindsym"), args)) => self.bind(&name, command, args),
-            Some(("set", args)) if args.len() >= 2 => self.set(&args[0], args[1..].join(" ")),
+            "include" if mode == DEFAULT_MODE && !rest.is_empty() => {
+                let paths = split_args(&self.replace_variables(&rest.join(" ")));
+                let paths: Vec<&str> = paths.iter().map(|p| unquote(p)).collect();
+                self.include(dir, &paths.join(" "));
+            }
+            "bindsym" | "unbindsym" if mode == DEFAULT_MODE => {
+                let args = split_args(&self.replace_variables(&rest.join(" ")));
+                let unbind = name == "unbindsym";
+                match BindingId::from_bindsym(&args, unbind) {
+                    Some(id) if unbind => self.bindings.remove(&id),
+                    Some(id) => self.bindings.insert(id),
+                    None => false,
+                };
+            }
             _ => (),
-        }
-    }
-
-    fn bind(&mut self, mode: &str, command: &str, args: &[String]) {
-        if mode != DEFAULT_MODE {
-            return;
-        }
-        let unbind = command == "unbindsym";
-        if let Some(id) = BindingId::from_bindsym(args, unbind) {
-            if unbind {
-                self.bindings.remove(&id);
-            } else {
-                self.bindings.insert(id);
-            }
         }
     }
 
     fn set(&mut self, name: &str, value: String) {
-        let name = if name.starts_with('$') {
-            name.to_string()
-        } else {
-            format!("${name}")
-        };
-        match self.variables.iter_mut().find(|(n, _)| *n == name) {
+        if !name.starts_with('$') {
+            return;
+        }
+        match self.variables.iter_mut().find(|(n, _)| n == name) {
             Some((_, old)) => *old = value,
             None => {
-                self.variables.push((name, value));
+                self.variables.push((name.to_string(), value));
                 self.variables
                     .sort_by_key(|(name, _)| std::cmp::Reverse(name.len()));
             }
@@ -583,52 +374,41 @@ where
         value
     }
 
-    /// Replaces `$name` with the variable's value wherever it appears, as
-    /// sway does before running a command. `$$` stands for `$`, and an
-    /// escaped `\$` is left alone.
+    /// Replaces `$name` with the variable's value, longest name first, as
+    /// sway does before running a command.
     fn replace_variables(&self, line: &str) -> String {
         let mut replaced = String::with_capacity(line.len());
         let mut rest = line;
         while let Some(at) = rest.find('$') {
-            let (before, from) = rest.split_at(at);
-            replaced.push_str(before);
-            if replaced.ends_with('\\') && !replaced.ends_with("\\\\") {
-                replaced.push('$');
-                rest = &from[1..];
-            } else if let Some(after) = from.strip_prefix("$$") {
-                replaced.push('$');
-                rest = after;
-            } else if let Some((name, value)) = self
+            replaced.push_str(&rest[..at]);
+            let from = &rest[at..];
+            match self
                 .variables
                 .iter()
-                .find(|(name, _)| from.starts_with(name.as_str()))
+                .find(|(n, _)| from.starts_with(n.as_str()))
             {
-                replaced.push_str(value);
-                rest = &from[name.len()..];
-            } else {
-                replaced.push('$');
-                rest = &from[1..];
+                Some((name, value)) => {
+                    replaced.push_str(value);
+                    rest = &from[name.len()..];
+                }
+                None => {
+                    replaced.push('$');
+                    rest = &from[1..];
+                }
             }
         }
-        replaced.push_str(rest);
-        replaced
+        replaced + rest
     }
 
-    /// `include <paths>`: every file the paths expand to, relative to the
-    /// including file's directory, in the order sway expands them.
+    /// `include <paths>`: every file the paths expand to, in the order sway
+    /// reads them, each file once.
     fn include(&mut self, dir: &Path, paths: &str) {
-        let Some(paths) = expand_words(paths, dir, &self.env) else {
-            info!("Not following include {paths:?}: sway's expansion of it is not supported");
-            return;
-        };
-        for path in paths {
-            let full = dir.join(&path);
-            let Ok(real) = fs::canonicalize(&full) else {
-                debug!("{full:?} not found");
+        for path in wordexp(paths, dir) {
+            let Ok(real) = fs::canonicalize(&path) else {
+                debug!("{path:?} not found");
                 continue;
             };
             if self.chain.contains(&real) {
-                debug!("{real:?} already included once, not including it again");
                 continue;
             }
             match fs::read_to_string(&real) {
@@ -642,187 +422,76 @@ where
     }
 }
 
-/// Expands an `include` argument the way sway's `wordexp` does: into words
-/// split on blanks outside quotes, with `~` and environment variables
-/// expanded, and glob patterns replaced by the paths they match (relative
-/// patterns from `dir`), sorted. `None` for what is not supported: command
-/// substitution, or characters `wordexp` refuses.
-fn expand_words<E>(input: &str, dir: &Path, env: &E) -> Option<Vec<PathBuf>>
-where
-    E: Fn(&str) -> Option<String>,
-{
-    // Each word as (text, whether each character is quoted).
-    let mut words: Vec<Vec<(char, bool)>> = Vec::new();
-    let mut word: Vec<(char, bool)> = Vec::new();
-    let mut in_word = false;
-    let (mut single, mut double) = (false, false);
-    let mut chars = input.chars().peekable();
-    while let Some(c) = chars.next() {
-        match c {
-            '\'' if !double => {
-                single = !single;
-                in_word = true;
-            }
-            '"' if !single => {
-                double = !double;
-                in_word = true;
-            }
-            '\\' if !single => {
-                let next = chars.next()?;
-                word.push((next, true));
-                in_word = true;
-            }
-            '`' if !single => return None,
-            '$' if !single => {
-                if chars.peek() == Some(&'(') {
-                    return None;
-                }
-                let name: String = if chars.peek() == Some(&'{') {
-                    chars.next();
-                    let name: String = chars.by_ref().take_while(|&c| c != '}').collect();
-                    name
-                } else {
-                    let mut name = String::new();
-                    while let Some(&c) = chars.peek() {
-                        if c.is_ascii_alphanumeric() || c == '_' {
-                            name.push(c);
-                            chars.next();
-                        } else {
-                            break;
-                        }
-                    }
-                    if name.is_empty() {
-                        word.push(('$', double));
-                        in_word = true;
-                        continue;
-                    }
-                    name
-                };
-                let value = env(&name).unwrap_or_default();
-                word.extend(value.chars().map(|c| (c, double)));
-                in_word = true;
-            }
-            '~' if !single && !double && word.is_empty() && !in_word => {
-                let user: String =
-                    std::iter::from_fn(|| chars.next_if(|&c| c != '/' && !WHITESPACE.contains(&c)))
-                        .collect();
-                if !user.is_empty() {
-                    // Another user's home directory: not something a
-                    // session configuration relies on.
-                    return None;
-                }
-                let home = env("HOME")?;
-                word.extend(home.chars().map(|c| (c, true)));
-                in_word = true;
-            }
-            c if !single && !double && WHITESPACE.contains(&c) => {
-                if in_word {
-                    words.push(std::mem::take(&mut word));
-                    in_word = false;
-                }
-            }
-            '|' | '&' | ';' | '<' | '>' | '(' | ')' | '{' | '}' if !single && !double => {
-                return None
-            }
-            c => {
-                word.push((c, single || double));
-                in_word = true;
-            }
-        }
+/// The C library's wordexp(3), which the libc crate this daemon builds with
+/// does not declare.
+mod c {
+    #[repr(C)]
+    pub struct WordexpT {
+        pub we_wordc: libc::size_t,
+        pub we_wordv: *mut *mut libc::c_char,
+        pub we_offs: libc::size_t,
     }
-    if single || double {
-        return None;
+
+    extern "C" {
+        pub fn wordexp(
+            words: *const libc::c_char,
+            result: *mut WordexpT,
+            flags: libc::c_int,
+        ) -> libc::c_int;
+        pub fn wordfree(result: *mut WordexpT);
     }
-    if in_word {
-        words.push(word);
-    }
-    let mut paths = Vec::new();
-    for word in words {
-        let is_pattern = word
-            .iter()
-            .any(|&(c, quoted)| !quoted && matches!(c, '*' | '?' | '['));
-        let literal: String = word.iter().map(|&(c, _)| c).collect();
-        let matches = if is_pattern {
-            glob(&word, dir)
-        } else {
-            Vec::new()
-        };
-        if matches.is_empty() {
-            // Not a pattern, or one that matches nothing: wordexp keeps the
-            // word as it is.
-            paths.push(PathBuf::from(literal));
-        } else {
-            paths.extend(matches);
-        }
-    }
-    Some(paths)
+
+    /// `WRDE_NOCMD`: the daemon never runs a command substitution.
+    pub const WRDE_NOCMD: libc::c_int = 1 << 2;
 }
 
-/// The paths a glob pattern matches, relative ones from `dir`, as the C
-/// library's glob(3) finds and sorts them for sway's wordexp(3). Each
-/// character is marked quoted (literal) or not.
-fn glob(pattern: &[(char, bool)], dir: &Path) -> Vec<PathBuf> {
-    /// Adds `c` to a glob pattern, escaped if it would mean something else.
-    fn push_literal(pattern: &mut Vec<u8>, c: &[u8]) {
-        if matches!(c, b"*" | b"?" | b"[" | b"]" | b"\\") {
-            pattern.push(b'\\');
+/// Expands an `include` argument with wordexp(3), as sway does. sway expands
+/// it from the including file's directory; this daemon has threads, so a
+/// relative path gets that directory in front instead, escaped.
+fn wordexp(paths: &str, dir: &Path) -> Vec<PathBuf> {
+    let mut words = String::new();
+    if !paths.starts_with(['/', '~', '$']) {
+        for c in dir.to_string_lossy().chars() {
+            if !(c.is_alphanumeric() || "/._-".contains(c)) {
+                words.push('\\');
+            }
+            words.push(c);
         }
-        pattern.extend_from_slice(c);
+        words.push('/');
     }
-    let relative = pattern.first().map(|&(c, _)| c) != Some('/');
-    let mut bytes = Vec::new();
-    let mut prefix_len = 0;
-    if relative {
-        // glob(3) resolves relative patterns from the current directory,
-        // which sway had changed to the including file's directory; this
-        // daemon has threads, so the directory goes into the pattern.
-        let dir = dir.as_os_str().as_bytes();
-        for b in dir.chunks(1) {
-            push_literal(&mut bytes, b);
-        }
-        if !dir.ends_with(b"/") {
-            bytes.push(b'/');
-        }
-        prefix_len = dir.len() + usize::from(!dir.ends_with(b"/"));
-    }
-    let mut buffer = [0_u8; 4];
-    for &(c, quoted) in pattern {
-        let c = c.encode_utf8(&mut buffer).as_bytes();
-        if quoted {
-            push_literal(&mut bytes, c);
-        } else {
-            bytes.extend_from_slice(c);
-        }
-    }
-    let Ok(pattern) = CString::new(bytes) else {
+    words.push_str(paths);
+    let Ok(words) = CString::new(words) else {
         return Vec::new();
     };
-    // SAFETY: an all-zero glob_t is the documented initial state.
-    let mut found: libc::glob_t = unsafe { std::mem::zeroed() };
-    // SAFETY: `pattern` is NUL-terminated and `found` is valid for writes.
-    let status = unsafe { libc::glob(pattern.as_ptr(), 0, None, &mut found) };
-    let mut paths = Vec::new();
-    if status == 0 {
-        for i in 0..found.gl_pathc {
-            // SAFETY: glob(3) set gl_pathc valid NUL-terminated strings.
-            let path = unsafe { CStr::from_ptr(*found.gl_pathv.add(i)) }.to_bytes();
-            // The matches as sway saw them: relative to the including file.
-            let path = if relative {
-                &path[prefix_len.min(path.len())..]
-            } else {
-                path
-            };
-            paths.push(PathBuf::from(OsStr::from_bytes(path)));
-        }
+    let mut result = c::WordexpT {
+        we_wordc: 0,
+        we_wordv: std::ptr::null_mut(),
+        we_offs: 0,
+    };
+    // SAFETY: `words` is NUL-terminated and `result` is valid for writes.
+    if unsafe { c::wordexp(words.as_ptr(), &mut result, c::WRDE_NOCMD) } != 0 {
+        info!("Not following include {paths:?}: wordexp(3) refuses it");
+        return Vec::new();
     }
-    // SAFETY: `found` was filled in by glob(3) or is still all zero.
-    unsafe { libc::globfree(&mut found) };
-    paths
+    let found = (0..result.we_wordc)
+        // SAFETY: wordexp(3) set `we_wordc` valid NUL-terminated strings.
+        .map(|i| unsafe { CStr::from_ptr(*result.we_wordv.add(i)) })
+        .map(|word| dir.join(word.to_string_lossy().as_ref()))
+        .collect();
+    // SAFETY: `result` was filled in by a successful wordexp(3).
+    unsafe { c::wordfree(&mut result) };
+    found
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    /// Held by every test that expands paths, so that the one setting an
+    /// environment variable does not race wordexp(3) reading it.
+    static ENV: Mutex<()> = Mutex::new(());
 
     fn id(combo: &str) -> BindingId {
         BindingId::new(combo, false, false).unwrap()
@@ -852,26 +521,16 @@ mod tests {
     }
 
     /// The bindings of `dir/config`, with `resources` answering
-    /// `set_from_resource` and `env` the environment.
-    fn bindings(
-        dir: &Path,
-        resources: &[(&str, &str)],
-        env: &[(&str, &str)],
-    ) -> BTreeSet<BindingId> {
+    /// `set_from_resource`.
+    fn bindings(dir: &Path, resources: &[(&str, &str)]) -> BTreeSet<BindingId> {
         let resources: HashMap<String, String> = resources
-            .iter()
-            .map(|(k, v)| (k.to_string(), v.to_string()))
-            .collect();
-        let env: HashMap<String, String> = env
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect();
         let path = dir.join("config");
         let text = fs::read_to_string(&path).unwrap();
-        let mut reader = Reader::new(
-            |name: &str| resources.get(name).cloned(),
-            |name: &str| env.get(name).cloned(),
-        );
+        let _env = ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let mut reader = Reader::new(|name: &str| resources.get(name).cloned());
         reader.read_main(&path, &text);
         reader.bindings
     }
@@ -936,7 +595,7 @@ mod tests {
                      bindsym $mod+Return exec foot\n\
                      bindsym --release $mod+z exec x\n\
                      include $keydir/*.conf\n\
-                     include $HOME/home.conf\n\
+                     include home/home.conf\n\
                      mode \"resize\" {\n\
                          bindsym $mod+F12 exec y\n\
                          unbindsym $mod+Return\n\
@@ -945,6 +604,7 @@ mod tests {
                      {\n\
                      bindsym $mod+F11 exec z\n\
                      }\n\
+                     mode resize bindsym $mod+F6 exec w\n\
                      bindsym $mod+a \\\n\
                        exec continued\n",
                 ),
@@ -955,14 +615,13 @@ mod tests {
                 // `$mod` is Mod1 from here on, as nested.conf set it.
                 ("cfg.d/20-unbind.conf", "unbindsym Mod4+F10\n"),
                 ("nested.conf", "set $mod Mod1\nbindsym $mod+F9 exec b\n"),
+                // Read once only: the main file is not read again.
                 (
                     "home/home.conf",
-                    "bindsym ctrl+$mod+F8 exec c\ninclude ~/../config\n",
+                    "bindsym ctrl+$mod+F8 exec c\ninclude ../config\n",
                 ),
             ],
         );
-        let home = dir.0.join("home");
-        let found = bindings(&dir.0, &[], &[("HOME", home.to_str().unwrap())]);
         let expected = BTreeSet::from([
             id("Mod4+Return"),
             BindingId::new("Mod4+z", true, false).unwrap(),
@@ -970,7 +629,23 @@ mod tests {
             id("Control+Mod1+F8"),
             id("Mod1+a"),
         ]);
-        assert_eq!(found, expected);
+        assert_eq!(bindings(&dir.0, &[]), expected);
+    }
+
+    #[test]
+    fn a_bare_mode_line_does_not_move_later_bindings() {
+        // sway defers `mode <name>` alone until the configuration is loaded,
+        // so the bindings after it still go to the default mode.
+        let dir = Scratch::new(
+            "baremode",
+            &[(
+                "config",
+                "mode resize bindsym Escape mode default\n\
+                 mode resize\n\
+                 bindsym Mod4+F5 exec after\n",
+            )],
+        );
+        assert_eq!(bindings(&dir.0, &[]), BTreeSet::from([id("Mod4+F5")]));
     }
 
     #[test]
@@ -989,7 +664,7 @@ mod tests {
             )],
         );
         assert_eq!(
-            bindings(&dir.0, &[], &[]),
+            bindings(&dir.0, &[]),
             BTreeSet::from([id("Mod4+Return"), id("Mod4+F7")])
         );
     }
@@ -1008,155 +683,51 @@ mod tests {
             )],
         );
         assert_eq!(
-            bindings(&dir.0, &[("sb.key", "Return")], &[]),
+            bindings(&dir.0, &[("sb.key", "Return")]),
             BTreeSet::from([id("Mod4+Return"), id("Mod4+F11")])
         );
         assert_eq!(
-            bindings(&dir.0, &[], &[]),
+            bindings(&dir.0, &[]),
             BTreeSet::from([id("Mod4+F10"), id("Mod4+F11")])
         );
     }
 
     #[test]
-    fn resource_arguments_keep_their_quotes_like_set() {
-        // sway-regolith passes `set_from_resource` arguments on with their
-        // quotes, as it does for `set`: a quoted resource name is looked up
-        // with its quotes, and a quoted fallback value keeps them, so sway
-        // rejects `Mod4+"F9"`, just as it does after `set $q "F9"`.
-        let dir = Scratch::new(
-            "resourcequotes",
-            &[(
-                "config",
-                "set_from_resource $named \"sb.key\" F10\n\
-                 set_from_resource $quoted sb.absent \"F9\"\n\
-                 set $q \"F8\"\n\
-                 bindsym Mod4+$named exec a\n\
-                 bindsym Mod4+$quoted exec b\n\
-                 bindsym Mod4+$q exec c\n",
-            )],
-        );
-        assert_eq!(
-            bindings(&dir.0, &[("sb.key", "Return"), ("\"sb.key\"", "F7")], &[]),
-            BTreeSet::from([id("Mod4+F7")])
-        );
+    fn longest_variable_name_wins() {
+        let mut reader = Reader::new(|_: &str| None);
+        reader.set("$m", "a".into());
+        reader.set("$mod", "Mod4".into());
+        assert_eq!(reader.replace_variables("$mod+$m $x"), "Mod4+a $x");
     }
 
     #[test]
-    fn longest_variable_name_wins_and_dollars_escape() {
-        let reader = {
-            let mut reader = Reader::new(|_: &str| None, |_: &str| None);
-            reader.set("$m", "a".into());
-            reader.set("$mod", "Mod4".into());
-            reader
-        };
-        assert_eq!(
-            reader.replace_variables("$mod+$m $$mod \\$m"),
-            "Mod4+a $mod \\$m"
-        );
-    }
-
-    #[test]
-    fn arguments_unescape_like_sway() {
-        assert_eq!(unescape("a\\nb\\tc"), "a\nb\tc");
-        assert_eq!(unescape("q\\\"q \\\\ \\'"), "q\"q \\ '");
-        // Escapes sway does not know keep their backslash.
-        assert_eq!(unescape("escaped\\ keys.conf"), "escaped\\ keys.conf");
-        assert_eq!(unescape("x\\[1\\].conf"), "x\\[1\\].conf");
-        assert_eq!(unescape("cut\\0here"), "cut");
-        assert_eq!(unescape("a\\x41rest"), "a\u{41}rest");
-        assert_eq!(unescape("trailing\\"), "trailing\\");
-    }
-
-    #[test]
-    fn include_keeps_escaped_and_inner_quoted_spaces() {
-        let dir = Scratch::new(
-            "escaped",
-            &[
-                (
-                    "config",
-                    "include escaped\\ keys.conf\n\
-                     include ./\"quoted dir\"/*.conf\n\
-                     set $d escaped\\ var\n\
-                     include $d.conf\n\
-                     include \"split here.conf\"\n",
-                ),
-                ("escaped keys.conf", "bindsym Mod4+Return exec a\n"),
-                ("quoted dir/one.conf", "bindsym Mod4+F9 exec b\n"),
-                ("escaped var.conf", "bindsym Mod4+F8 exec c\n"),
-                // sway strips these quotes, so wordexp splits the path.
-                ("split here.conf", "bindsym Mod4+F7 exec d\n"),
-            ],
-        );
-        assert_eq!(
-            bindings(&dir.0, &[], &[]),
-            BTreeSet::from([id("Mod4+Return"), id("Mod4+F9"), id("Mod4+F8")])
-        );
-    }
-
-    #[test]
-    fn include_words_expand_like_wordexp() {
+    fn includes_expand_like_wordexp() {
         let dir = Scratch::new(
             "words",
             &[
-                ("b.conf", ""),
-                ("a.conf", ""),
-                (".hidden.conf", ""),
-                ("x[1].conf", ""),
+                (
+                    "config",
+                    "include $INPUTD_SWAY_CONFIG_TEST/*.conf\n\
+                     include sub\\ dir/[c].conf\n\
+                     include \"star*\"\n\
+                     include $(touch ran)\n",
+                ),
+                ("env/a.conf", "bindsym Mod4+F1 exec a\n"),
+                ("env/b.conf", "bindsym Mod4+F2 exec b\n"),
+                ("sub dir/c.conf", "bindsym Mod4+F3 exec c\n"),
+                // sway strips the quotes before wordexp(3), which globs.
+                ("star-matched", "bindsym Mod4+F4 exec d\n"),
             ],
         );
-        let env = |name: &str| (name == "HOME").then(|| "/srv/u".to_string());
+        let _env = ENV.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("INPUTD_SWAY_CONFIG_TEST", dir.0.join("env"));
+        let path = dir.0.join("config");
+        let mut reader = Reader::new(|_: &str| None);
+        reader.read_main(&path, &fs::read_to_string(&path).unwrap());
         assert_eq!(
-            expand_words("*.conf ~/x.conf $HOME/y", &dir.0, &env),
-            Some(vec![
-                PathBuf::from("a.conf"),
-                PathBuf::from("b.conf"),
-                PathBuf::from("x[1].conf"),
-                PathBuf::from("/srv/u/x.conf"),
-                PathBuf::from("/srv/u/y"),
-            ])
+            reader.bindings,
+            BTreeSet::from([id("Mod4+F1"), id("Mod4+F2"), id("Mod4+F3"), id("Mod4+F4")])
         );
-        assert_eq!(
-            expand_words("x\\[1\\].conf none*", &dir.0, &env),
-            Some(vec![PathBuf::from("x[1].conf"), PathBuf::from("none*")])
-        );
-        assert_eq!(expand_words("$(echo a)", &dir.0, &env), None);
-        assert_eq!(
-            expand_words("[ab].conf", &dir.0, &env),
-            Some(vec![PathBuf::from("a.conf"), PathBuf::from("b.conf")])
-        );
-    }
-
-    #[test]
-    fn include_globs_follow_the_c_library() {
-        let dir = Scratch::new(
-            "classes",
-            &[
-                ("cfg.d/1-keys.conf", ""),
-                ("cfg.d/20-more.conf", ""),
-                ("cfg.d/a-decoy.conf", ""),
-                ("sub dir/[x].conf", ""),
-            ],
-        );
-        let env = |_: &str| None;
-        assert_eq!(
-            expand_words("cfg.d/[[:digit:]]*.conf", &dir.0, &env),
-            Some(vec![
-                PathBuf::from("cfg.d/1-keys.conf"),
-                PathBuf::from("cfg.d/20-more.conf"),
-            ])
-        );
-        assert_eq!(
-            expand_words("cfg.d/[![:digit:]]*", &dir.0, &env),
-            Some(vec![PathBuf::from("cfg.d/a-decoy.conf")])
-        );
-        assert_eq!(
-            expand_words("'sub dir'/*.conf", &dir.0, &env),
-            Some(vec![PathBuf::from("sub dir/[x].conf")])
-        );
-        let absolute = format!("{}/cfg.d/2*", dir.0.display());
-        assert_eq!(
-            expand_words(&absolute, &dir.0, &env),
-            Some(vec![dir.0.join("cfg.d/20-more.conf")])
-        );
+        assert!(!dir.0.join("ran").exists(), "a command substitution ran");
     }
 }
