@@ -14,7 +14,7 @@ use super::keys::{following_keys, KeyPress, Layouts};
 use crate::utils;
 use log::{debug, info, warn};
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, Write};
@@ -312,39 +312,56 @@ impl Worker {
     }
 }
 
-/// i3's running configuration: the main file with every included file in
-/// place, as i3 reports them with variables expanded. The daemon's own
-/// include is left out.
+/// i3's running configuration, as i3 reports it. The daemon's own include
+/// is left out.
 fn running_config(own: Option<PathBuf>) -> swayipc::Fallible<Vec<Binding>> {
     let mut stream: UnixStream = Connection::new()?.into();
     stream.write_all(&CommandType::GetConfig.encode())?;
     let reply: Value = serde_json::from_slice(&utils::receive_message(&mut stream)?.1)?;
-    let mut files = HashMap::new();
-    let mut main = None;
-    for file in reply["included_configs"].as_array().into_iter().flatten() {
-        if let (Some(path), Some(text)) = (
-            file["path"].as_str(),
-            file["variable_replaced_contents"].as_str(),
-        ) {
-            main.get_or_insert_with(|| (PathBuf::from(path), text.to_string()));
-            files.insert(PathBuf::from(path), text.to_string());
-        }
-    }
-    Ok(match main {
-        Some((path, text)) => {
-            let dir = path.parent().unwrap_or(Path::new("/")).to_path_buf();
-            Reader::new(Wm::I3, &files, false)
-                .skip(own)
-                .read(&text, Some(&path), &dir)
-        }
+    Ok(reported_bindings(&reply, own))
+}
+
+/// The bindings of a `GET_CONFIG` reply. i3 lists every file it read in
+/// `included_configs`, the main one first and each where i3 came to its
+/// `include`, with the variables expanded. i3 has resolved the includes
+/// itself, command substitutions such as Regolith's
+/// `include $(/usr/bin/regolith-wm-partials i3)` included, so each file is
+/// read on its own, in i3's order, and its `include` lines are left alone.
+/// A binding written after an `include` line counts as coming before the
+/// included file's bindings, which only matters for keys bound twice.
+fn reported_bindings(reply: &Value, own: Option<PathBuf>) -> Vec<Binding> {
+    let own = own.map(|p| fs::canonicalize(&p).unwrap_or(p));
+    let files: Vec<(PathBuf, &str)> = reply["included_configs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|file| {
+            Some((
+                PathBuf::from(file["path"].as_str()?),
+                file["variable_replaced_contents"].as_str()?,
+            ))
+        })
+        .collect();
+    if files.is_empty() {
         // An i3 that reports the main file only.
-        None => {
-            let text = reply["config"].as_str().unwrap_or_default();
-            Reader::new(Wm::I3, &super::config::Disk, true)
-                .skip(own)
-                .read(text, None, Path::new("/"))
-        }
-    })
+        let text = reply["config"].as_str().unwrap_or_default();
+        return Reader::new(Wm::I3, &super::config::Disk, true)
+            .skip(own)
+            .read(text, None, Path::new("/"));
+    }
+    files
+        .into_iter()
+        .filter(|(path, _)| match &own {
+            Some(own) => path != own && fs::canonicalize(path).ok().as_ref() != Some(own),
+            None => true,
+        })
+        .flat_map(|(path, text)| {
+            let dir = path.parent().unwrap_or(Path::new("/")).to_path_buf();
+            Reader::new(Wm::I3, &super::config::Disk, false)
+                .without_includes()
+                .read(text, Some(&path), &dir)
+        })
+        .collect()
 }
 
 /// Reload i3, keeping the binding mode the user is in.
@@ -495,6 +512,39 @@ mod tests {
         ('a'..='z')
             .map(|c| format!("bindsym $mod+{c} workspace {c}\n"))
             .collect::<String>()
+    }
+
+    #[test]
+    fn reported_files_are_read_in_i3s_order_without_their_includes() {
+        // Regolith's i3 config since regolith-wm-config#133: the main file
+        // includes its partials through a command substitution.
+        let reply = serde_json::json!({
+            "config": "include $(/usr/bin/regolith-wm-partials i3)\n",
+            "included_configs": [
+                {"path": "/etc/regolith/i3/config",
+                 "raw_contents": "include $(/usr/bin/regolith-wm-partials i3)\n",
+                 "variable_replaced_contents": "include $(/usr/bin/regolith-wm-partials i3)\n"},
+                {"path": "/run/user/1000/regolith/i3/layout-bindings",
+                 "raw_contents": "bindcode Mod4+Group2+29 nop\n",
+                 "variable_replaced_contents": "bindcode Mod4+Group2+29 nop\n"},
+                {"path": "/run/user/1000/regolith3/wm-partials/i3",
+                 "raw_contents": "set $mod Mod4\nbindsym $mod+z workspace z\ninclude nowhere\n",
+                 "variable_replaced_contents": "set $mod Mod4\nbindsym Mod4+z workspace z\ninclude nowhere\n\
+                     mode \"Resize Mode\" {\n    bindsym Escape mode default\n}\n"},
+            ],
+        });
+        let own = Some(PathBuf::from("/run/user/1000/regolith/i3/layout-bindings"));
+        let read: Vec<(String, String)> = reported_bindings(&reply, own)
+            .iter()
+            .map(|b| (b.mode.clone(), b.command.clone()))
+            .collect();
+        assert_eq!(
+            read,
+            [
+                (String::from("default"), String::from("workspace z")),
+                (String::from("Resize Mode"), String::from("mode default")),
+            ]
+        );
     }
 
     #[test]

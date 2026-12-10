@@ -106,6 +106,9 @@ pub struct Reader<'a> {
     expand: bool,
     /// Files whose bindings are not read: the daemon's own include.
     skip: Vec<PathBuf>,
+    /// Whether `include` lines are followed (i3 reports the files it
+    /// included itself).
+    includes: bool,
     /// The resources `set_from_resource` reads.
     resources: HashMap<String, String>,
     variables: Vec<(String, String)>,
@@ -120,6 +123,7 @@ impl<'a> Reader<'a> {
             files,
             expand,
             skip: Vec::new(),
+            includes: true,
             resources: HashMap::new(),
             variables: Vec::new(),
             seen: Vec::new(),
@@ -130,6 +134,13 @@ impl<'a> Reader<'a> {
     pub fn skip(mut self, path: Option<PathBuf>) -> Self {
         self.skip
             .extend(path.map(|p| fs::canonicalize(&p).unwrap_or(p)));
+        self
+    }
+
+    /// Leave `include` lines alone: the text is one file of those the
+    /// window manager reported, which already lists the included ones.
+    pub fn without_includes(mut self) -> Self {
+        self.includes = false;
         self
     }
 
@@ -185,6 +196,9 @@ impl<'a> Reader<'a> {
             if blocks.is_empty() {
                 let words = words(&line);
                 if words.first().map(|&(s, e)| &line[s..e]) == Some("include") {
+                    if !self.includes {
+                        continue;
+                    }
                     if let Some(&(start, _)) = words.get(1) {
                         for path in include_paths(&line[start..], dir) {
                             self.read_file(path);
