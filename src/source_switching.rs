@@ -521,8 +521,10 @@ impl Switcher {
     /// up" does, becomes the current source and the most recent one. It is
     /// how a user makes a source the default there, sway starts on the
     /// first layout, and Settings records the old first source as the most
-    /// recent the first time the list is edited.
-    fn sources_changed(&mut self) {
+    /// recent the first time the list is edited. It applies to edits of the
+    /// list only (`edited`): when IBus reports its engines, a source that
+    /// becomes usable at the top doesn't replace the current one.
+    fn sources_changed(&mut self, edited: bool) {
         let old = std::mem::take(&mut self.sources);
         let current = self.current.take().and_then(|i| old.get(i).cloned());
         let configured = self.read_sources();
@@ -538,7 +540,7 @@ impl Switcher {
         }
         let history = std::mem::take(&mut self.recent);
         self.set_recent(history);
-        if put_on_top(&old, &self.sources) {
+        if edited && put_on_top(&old, &self.sources) {
             info!("{:?} was put first, making it current", self.sources[0]);
             self.activate(0, true);
             self.send_fence();
@@ -564,7 +566,7 @@ impl Switcher {
     fn engine_list_changed(&mut self) {
         let configured: Vec<Source> = self.settings.get("sources");
         if effective_sources(configured, &self.rules) != self.listed {
-            self.sources_changed();
+            self.sources_changed(false);
         }
     }
 
@@ -847,7 +849,7 @@ pub fn start() {
         match msg {
             Msg::Sway(ev) => s.on_event(ev),
             Msg::Input(ev) => s.on_input(ev),
-            Msg::Setting(key) if key == "sources" => s.sources_changed(),
+            Msg::Setting(key) if key == "sources" => s.sources_changed(true),
             Msg::Setting(_) => s.per_window_changed(),
             Msg::Call(call, invocation) => activated = s.on_call(call, invocation.into_inner()),
         }
