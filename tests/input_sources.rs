@@ -100,12 +100,12 @@ fn list_edits_are_applied_after_clearing_the_variants() {
     );
     for (value, layouts, variants, current) in [
         // Settings' "Move up": the old variants don't fit the new layouts.
-        // us stays current, at its new position.
+        // de, put above us, becomes current.
         (
             "[('xkb', 'de+nodeadkeys'), ('xkb', 'us')]",
             "de,us",
             "nodeadkeys,",
-            1,
+            0,
         ),
         // An added variant: it doesn't fit the old layouts. A group without
         // the locale layout keeps a slot for it: gb's keymap gets us.
