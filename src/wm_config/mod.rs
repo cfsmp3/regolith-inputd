@@ -180,7 +180,8 @@ impl<'a> Reader<'a> {
             let (mode, command) = mode_command(&line);
             let args = words(command);
             let name = args.first().map(|&(s, e)| &command[s..e]);
-            if name == Some("include") && mode.as_ref().is_none_or(|mode| mode.name == "default") {
+            let default_mode = !mode.as_ref().is_some_and(|mode| mode.name != "default");
+            if name == Some("include") && default_mode {
                 if let Some(&(start, _)) = args.get(1) {
                     let paths = match self.syntax {
                         Syntax::Sway => sway::include_paths(&command[start..], dir),
