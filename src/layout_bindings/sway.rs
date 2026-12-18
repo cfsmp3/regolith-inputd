@@ -13,11 +13,11 @@
 //! sway's events and the input-sources settings changes reach it through one
 //! channel.
 
-use super::config::{Binding, Disk, Reader, Wm, MOD_NAMES};
+use super::config::{bindings, Binding, Wm, MOD_NAMES};
 use super::keys::{following_keys, Layouts};
 use crate::input_sources::{self, effective_sources};
-use crate::utils;
 use crate::xkb_rules::XkbRules;
+use crate::{utils, wm_config};
 use gio::prelude::*;
 use gio::{BusType, Cancellable, DBusCallFlags, Settings};
 use log::{debug, info, warn};
@@ -236,16 +236,24 @@ impl Owner {
             .unwrap_or_else(|_| String::from("default"));
         match conn.get_config() {
             Ok(config) => {
-                // sway reports the main file only; relative includes are
-                // taken from the user's sway configuration directory.
-                let dir = env::var_os("XDG_CONFIG_HOME")
-                    .map(PathBuf::from)
-                    .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
-                    .unwrap_or_default()
-                    .join("sway");
-                self.bindings = Reader::new(Wm::Sway, &Disk, true)
-                    .resources(resources())
-                    .read(&config.config, None, &dir);
+                let path = wm_config::sway_path(&mut conn)
+                    .ok()
+                    .filter(|path| !path.as_os_str().is_empty())
+                    .unwrap_or_else(|| {
+                        // Older sessions may only report the config text.
+                        env::var_os("XDG_CONFIG_HOME")
+                            .map(PathBuf::from)
+                            .or_else(|| {
+                                env::var_os("HOME").map(|home| PathBuf::from(home).join(".config"))
+                            })
+                            .unwrap_or_default()
+                            .join("sway/config")
+                    });
+                let resources = resources();
+                let statements = wm_config::read_sway(&path, &config.config, |name| {
+                    resources.get(name).cloned()
+                });
+                self.bindings = bindings(statements, Wm::Sway);
             }
             Err(e) => debug!("Cannot read sway's configuration: {e}"),
         }

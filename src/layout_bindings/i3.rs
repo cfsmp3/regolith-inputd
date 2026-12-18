@@ -9,9 +9,9 @@
 //! on its own: the binding that key should run in that group, or `nop` when
 //! it should run none. When the file's contents change, i3 reloads it.
 
-use super::config::{Binding, Key, Reader, Wm, MOD_NAMES};
+use super::config::{bindings as layout_bindings, Binding, Key, Wm, MOD_NAMES};
 use super::keys::{following_keys, KeyPress, Layouts};
-use crate::utils;
+use crate::{utils, wm_config};
 use log::{debug, info, warn};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -280,8 +280,8 @@ impl Worker {
     }
 
     fn read_config(&mut self) {
-        match running_config(self.path.clone()) {
-            Ok(bindings) => self.bindings = Some(bindings),
+        match Connection::new().and_then(|conn| wm_config::read_i3(conn, self.path.as_deref())) {
+            Ok(statements) => self.bindings = Some(layout_bindings(statements, Wm::I3)),
             Err(e) => debug!("Cannot read i3's configuration: {e}"),
         }
     }
@@ -310,58 +310,6 @@ impl Worker {
             warn!("Cannot reload i3: {e}");
         }
     }
-}
-
-/// i3's running configuration, as i3 reports it. The daemon's own include
-/// is left out.
-fn running_config(own: Option<PathBuf>) -> swayipc::Fallible<Vec<Binding>> {
-    let mut stream: UnixStream = Connection::new()?.into();
-    stream.write_all(&CommandType::GetConfig.encode())?;
-    let reply: Value = serde_json::from_slice(&utils::receive_message(&mut stream)?.1)?;
-    Ok(reported_bindings(&reply, own))
-}
-
-/// The bindings of a `GET_CONFIG` reply. i3 lists every file it read in
-/// `included_configs`, the main one first and each where i3 came to its
-/// `include`, with the variables expanded. i3 has resolved the includes
-/// itself, command substitutions such as Regolith's
-/// `include $(/usr/bin/regolith-wm-partials i3)` included, so each file is
-/// read on its own, in i3's order, and its `include` lines are left alone.
-/// A binding written after an `include` line counts as coming before the
-/// included file's bindings, which only matters for keys bound twice.
-fn reported_bindings(reply: &Value, own: Option<PathBuf>) -> Vec<Binding> {
-    let own = own.map(|p| fs::canonicalize(&p).unwrap_or(p));
-    let files: Vec<(PathBuf, &str)> = reply["included_configs"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|file| {
-            Some((
-                PathBuf::from(file["path"].as_str()?),
-                file["variable_replaced_contents"].as_str()?,
-            ))
-        })
-        .collect();
-    if files.is_empty() {
-        // An i3 that reports the main file only.
-        let text = reply["config"].as_str().unwrap_or_default();
-        return Reader::new(Wm::I3, &super::config::Disk, true)
-            .skip(own)
-            .read(text, None, Path::new("/"));
-    }
-    files
-        .into_iter()
-        .filter(|(path, _)| match &own {
-            Some(own) => path != own && fs::canonicalize(path).ok().as_ref() != Some(own),
-            None => true,
-        })
-        .flat_map(|(path, text)| {
-            let dir = path.parent().unwrap_or(Path::new("/")).to_path_buf();
-            Reader::new(Wm::I3, &super::config::Disk, false)
-                .without_includes()
-                .read(text, Some(&path), &dir)
-        })
-        .collect()
 }
 
 /// Reload i3, keeping the binding mode the user is in.
@@ -502,10 +450,13 @@ fn mode_lines(bindings: &[&Binding], layouts: &Layouts, us: &Layouts, group: u32
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::layout_bindings::config::Disk;
+    use crate::wm_config::reported_statements;
 
     fn bindings(text: &str) -> Vec<Binding> {
-        Reader::new(Wm::I3, &Disk, true).read(text, None, Path::new("/"))
+        layout_bindings(
+            reported_statements(&serde_json::json!({"config": text}), None),
+            Wm::I3,
+        )
     }
 
     fn letters() -> String {
@@ -534,10 +485,11 @@ mod tests {
             ],
         });
         let own = Some(PathBuf::from("/run/user/1000/regolith/i3/layout-bindings"));
-        let read: Vec<(String, String)> = reported_bindings(&reply, own)
-            .iter()
-            .map(|b| (b.mode.clone(), b.command.clone()))
-            .collect();
+        let read: Vec<(String, String)> =
+            layout_bindings(reported_statements(&reply, own.as_deref()), Wm::I3)
+                .iter()
+                .map(|b| (b.mode.clone(), b.command.clone()))
+                .collect();
         assert_eq!(
             read,
             [
