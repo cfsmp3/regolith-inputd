@@ -1,16 +1,18 @@
 use gio::{prelude::ApplicationExtManual, traits::ApplicationExt, Application, ApplicationFlags};
 use log::{error, LevelFilter};
-use regolith_inputd::{layout_bindings, SettingsManager};
+use regolith_inputd::{layout_bindings, text_scaling, SettingsManager};
 
 fn main() {
     // Without RUST_LOG, errors are logged, and the warnings of the layout
-    // bindings: the reasons shortcuts may not follow the layout.
+    // bindings and of text scaling: the reasons shortcuts may not follow the
+    // layout, and sway's fonts not the text scaling factor.
     let mut logger = pretty_env_logger::formatted_builder();
     match std::env::var("RUST_LOG") {
         Ok(filters) => logger.parse_filters(&filters),
         Err(_) => logger
             .filter_level(LevelFilter::Error)
-            .filter_module("regolith_inputd::layout_bindings", LevelFilter::Warn),
+            .filter_module("regolith_inputd::layout_bindings", LevelFilter::Warn)
+            .filter_module("regolith_inputd::text_scaling", LevelFilter::Warn),
     };
     logger.init();
     let app = Application::new(Some("org.regolith.inputd"), ApplicationFlags::IS_SERVICE);
@@ -37,6 +39,8 @@ fn main() {
     }
     regolith_inputd::source_switching::start();
     layout_bindings::sway::start();
+    // i3 follows Xft.dpi itself; sway's fonts follow the factor from here.
+    text_scaling::start();
     app.hold();
     app.run();
 }

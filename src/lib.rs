@@ -11,6 +11,7 @@ mod shell;
 mod shortcuts;
 pub mod source_switching;
 mod sources_service;
+pub mod text_scaling;
 mod touchpad;
 mod touchscreen;
 mod trackball;

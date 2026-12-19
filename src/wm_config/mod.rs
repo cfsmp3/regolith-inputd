@@ -324,7 +324,7 @@ fn words(line: &str) -> Vec<(usize, usize)> {
 }
 
 /// A word without its surrounding quotes.
-fn unquote(word: &str) -> String {
+pub(crate) fn unquote(word: &str) -> String {
     for q in ['"', '\''] {
         if word.len() >= 2 && word.starts_with(q) && word.ends_with(q) {
             return word[1..word.len() - 1].replace(&format!("\\{q}"), &q.to_string());
