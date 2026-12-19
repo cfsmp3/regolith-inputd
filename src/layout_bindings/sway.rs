@@ -19,16 +19,14 @@ use crate::input_sources::{self, effective_sources};
 use crate::xkb_rules::XkbRules;
 use crate::{utils, wm_config};
 use gio::prelude::*;
-use gio::{BusType, Cancellable, DBusCallFlags, Settings};
+use gio::Settings;
 use log::{debug, info, warn};
 use serde::Deserialize;
 use serde_json::Value;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::env;
 use std::io::Write;
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
 use std::rc::Rc;
 use std::thread;
 use std::time::Duration;
@@ -234,27 +232,8 @@ impl Owner {
         self.mode = conn
             .get_binding_state()
             .unwrap_or_else(|_| String::from("default"));
-        match conn.get_config() {
-            Ok(config) => {
-                let path = wm_config::sway_path(&mut conn)
-                    .ok()
-                    .filter(|path| !path.as_os_str().is_empty())
-                    .unwrap_or_else(|| {
-                        // Older sessions may only report the config text.
-                        env::var_os("XDG_CONFIG_HOME")
-                            .map(PathBuf::from)
-                            .or_else(|| {
-                                env::var_os("HOME").map(|home| PathBuf::from(home).join(".config"))
-                            })
-                            .unwrap_or_default()
-                            .join("sway/config")
-                    });
-                let resources = resources();
-                let statements = wm_config::read_sway(&path, &config.config, |name| {
-                    resources.get(name).cloned()
-                });
-                self.bindings = bindings(statements, Wm::Sway);
-            }
+        match wm_config::running_sway(&mut conn) {
+            Ok(statements) => self.bindings = bindings(statements, Wm::Sway),
             Err(e) => debug!("Cannot read sway's configuration: {e}"),
         }
     }
@@ -405,36 +384,6 @@ impl Owner {
         self.read_keyboards();
         self.read_config();
         self.update();
-    }
-}
-
-/// The resource database of trawld, which sway-regolith's
-/// `set_from_resource` reads; empty when trawld does not answer, so that the
-/// variables take their defaults, as in sway.
-fn resources() -> HashMap<String, String> {
-    let reply = gio::bus_get_sync(BusType::Session, Cancellable::NONE).and_then(|bus| {
-        bus.call_sync(
-            Some("org.regolith.Trawl"),
-            "/org/regolith/Trawl",
-            "org.freedesktop.DBus.Properties",
-            "Get",
-            Some(&("org.regolith.trawl1", "Resources").to_variant()),
-            None,
-            DBusCallFlags::NONE,
-            2000,
-            Cancellable::NONE,
-        )
-    });
-    match reply {
-        Ok(reply) => reply
-            .try_child_value(0)
-            .and_then(|v| v.as_variant())
-            .and_then(|v| v.get())
-            .unwrap_or_default(),
-        Err(e) => {
-            debug!("Cannot read the resources from trawld: {e}");
-            HashMap::new()
-        }
     }
 }
 

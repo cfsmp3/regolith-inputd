@@ -1,4 +1,8 @@
 use super::{directory, words, Reader, Statement, Syntax};
+use gio::prelude::*;
+use gio::{BusType, Cancellable, DBusCallFlags};
+use std::collections::HashMap;
+use std::env;
 use std::ffi::{CStr, CString, OsStr};
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
@@ -8,6 +12,58 @@ use swayipc::Connection;
 /// The path of sway's loaded main configuration file.
 pub fn sway_path(conn: &mut Connection) -> swayipc::Fallible<PathBuf> {
     Ok(PathBuf::from(conn.get_version()?.loaded_config_file_name))
+}
+
+/// The configuration sway has loaded, read the way sway read it: the text
+/// `get_config` reports, its includes relative to the file sway names, and
+/// `set_from_resource` answered by trawld.
+pub fn running_sway(conn: &mut Connection) -> swayipc::Fallible<Vec<Statement>> {
+    let config = conn.get_config()?;
+    let path = sway_path(conn)
+        .ok()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| {
+            // Older sessions may only report the config text.
+            env::var_os("XDG_CONFIG_HOME")
+                .map(PathBuf::from)
+                .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
+                .unwrap_or_default()
+                .join("sway/config")
+        });
+    let resources = resources();
+    Ok(read_sway(&path, &config.config, |name| {
+        resources.get(name).cloned()
+    }))
+}
+
+/// The resource database of trawld, which sway-regolith's
+/// `set_from_resource` reads; empty when trawld does not answer, so that the
+/// variables take their defaults, as in sway.
+fn resources() -> HashMap<String, String> {
+    let reply = gio::bus_get_sync(BusType::Session, Cancellable::NONE).and_then(|bus| {
+        bus.call_sync(
+            Some("org.regolith.Trawl"),
+            "/org/regolith/Trawl",
+            "org.freedesktop.DBus.Properties",
+            "Get",
+            Some(&("org.regolith.trawl1", "Resources").to_variant()),
+            None,
+            DBusCallFlags::NONE,
+            2000,
+            Cancellable::NONE,
+        )
+    });
+    match reply {
+        Ok(reply) => reply
+            .try_child_value(0)
+            .and_then(|v| v.as_variant())
+            .and_then(|v| v.get())
+            .unwrap_or_default(),
+        Err(e) => {
+            log::debug!("Cannot read the resources from trawld: {e}");
+            HashMap::new()
+        }
+    }
 }
 
 /// Read sway's main config snapshot and expand its includes in place.

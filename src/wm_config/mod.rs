@@ -4,7 +4,7 @@ mod i3;
 mod sway;
 
 pub use i3::read_i3;
-pub use sway::{read_sway, sway_path};
+pub use sway::{read_sway, running_sway, sway_path};
 
 #[cfg(test)]
 pub(crate) use i3::{read_reported, reported_statements};
