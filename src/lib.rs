@@ -12,6 +12,7 @@ mod shortcuts;
 pub mod source_switching;
 mod sources_service;
 mod sway_config;
+mod text_scaling;
 mod touchpad;
 mod touchscreen;
 mod trackball;
@@ -40,6 +41,7 @@ use std::sync::{
 use std::thread;
 use std::time::Duration;
 use swayipc::{Connection as SwayConnection, Input, TickEvent};
+use text_scaling::TextScalingHandler;
 use touchpad::TouchpadHandler;
 use touchscreen::TouchscreenHandler;
 use trackball::TrackballHandler;
@@ -81,6 +83,7 @@ impl SettingsManager {
             Box::new(TouchpadHandler::new()),
             Box::new(InputSourcesHandler::new()),
             Box::new(CursorHandler::new()),
+            Box::new(TextScalingHandler::new()),
             Box::new(A11yKeyboardHandler::new()),
         ];
         match TrackballHandler::new() {
