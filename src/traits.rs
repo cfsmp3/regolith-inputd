@@ -91,6 +91,12 @@ pub trait InputHandler {
         None
     }
 
+    /// The GSettings key that [`InputHandler::sync_gsettings`] mirrors a
+    /// libinput setting (named as in sway's GET_INPUTS reply) to, if any.
+    fn mirrored_key(&self, _setting: &str) -> Option<&'static str> {
+        None
+    }
+
     /// Mirror a libinput setting (named as in sway's GET_INPUTS reply) that
     /// all devices of `sway_input_type` now have to GSettings.
     fn sync_gsettings(&self, _setting: &str, _value: &Value) -> Result<(), Box<dyn Error>> {
@@ -155,6 +161,14 @@ pub trait PointerMethods: InputHandler {
         let cmd = format!("input type:{pointer_type} natural_scroll {new_val}");
         self.sway_connection().run_command(cmd)?;
         Ok(())
+    }
+    /// The keys of the settings mice and touchpads share.
+    fn pointer_mirrored_key(&self, setting: &str) -> Option<&'static str> {
+        match setting {
+            "accel_speed" => Some("speed"),
+            "natural_scroll" => Some("natural-scroll"),
+            _ => None,
+        }
     }
     /// Mirror the settings mice and touchpads share to GSettings.
     fn sync_pointer_gsettings(&self, setting: &str, value: &Value) -> Result<(), Box<dyn Error>> {

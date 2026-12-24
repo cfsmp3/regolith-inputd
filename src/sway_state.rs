@@ -1,15 +1,36 @@
-use crate::utils;
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
-use swayipc::Fallible;
 
 /// An input device as sway reports it: identifier, type and libinput
 /// settings.
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq)]
 struct Device {
     identifier: String,
     input_type: String,
     libinput: Map<String, Value>,
+}
+
+impl Device {
+    /// The device a GET_INPUTS object or an input event describes.
+    fn from_json(input: &Value) -> Option<Device> {
+        Some(Device {
+            identifier: input["identifier"].as_str()?.to_string(),
+            input_type: input["type"].as_str()?.to_string(),
+            libinput: input["libinput"].as_object().cloned().unwrap_or_default(),
+        })
+    }
+
+    /// Whether `self` and `other` are the same device node. sway reports no
+    /// node of its own, and several nodes can share an identifier (a mouse
+    /// with a relative and an absolute node), so nodes are told apart by
+    /// the settings they support, which sway lists in full for each node.
+    /// sway configures devices by identifier, so nodes alike in all three
+    /// get the same commands.
+    fn same_node(&self, other: &Device) -> bool {
+        self.identifier == other.identifier
+            && self.input_type == other.input_type
+            && self.libinput.keys().eq(other.libinput.keys())
+    }
 }
 
 /// A libinput setting that every device of a type now agrees on, and that
@@ -26,30 +47,70 @@ pub struct Change {
 /// The libinput settings of sway's input devices. Several devices can
 /// share an identifier (a mouse with a relative and an absolute node, a
 /// receiver for several devices), so they are kept in a list.
-#[derive(Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct SwayState(Vec<Device>);
 
 impl SwayState {
-    pub fn read() -> Fallible<SwayState> {
-        Ok(SwayState::from_inputs(utils::get_inputs_json()?))
-    }
-
     /// The state of the devices in a GET_INPUTS reply.
     pub fn from_inputs(inputs: Vec<Value>) -> SwayState {
-        let mut devices = Vec::new();
-        for input in inputs {
-            let (Some(identifier), Some(input_type)) =
-                (input["identifier"].as_str(), input["type"].as_str())
-            else {
-                continue;
-            };
-            devices.push(Device {
-                identifier: identifier.to_string(),
-                input_type: input_type.to_string(),
-                libinput: input["libinput"].as_object().cloned().unwrap_or_default(),
-            });
+        SwayState(inputs.iter().filter_map(Device::from_json).collect())
+    }
+
+    fn node_mut(&mut self, device: &Device) -> Option<&mut Device> {
+        self.0.iter_mut().find(|d| d.same_node(device))
+    }
+
+    /// Take `input`, from an input event, as the device's state now; a
+    /// device not known yet is added. The settings that changed: what the
+    /// device had before for each setting `input` reports differently.
+    pub fn update(&mut self, input: &Value) -> Map<String, Value> {
+        let Some(device) = Device::from_json(input) else {
+            return Map::new();
+        };
+        match self.node_mut(&device) {
+            Some(known) => {
+                let changed = device
+                    .libinput
+                    .iter()
+                    .filter(|(setting, value)| known.libinput.get(*setting) != Some(*value))
+                    .map(|(setting, value)| (setting.clone(), value.clone()))
+                    .collect();
+                *known = device;
+                changed
+            }
+            None => {
+                let changed = device.libinput.clone();
+                self.0.push(device);
+                changed
+            }
         }
-        SwayState(devices)
+    }
+
+    /// Set `settings` on the device node `input` describes, leaving its
+    /// other settings as they are.
+    pub fn set(&mut self, input: &Value, settings: &Map<String, Value>) {
+        let Some(device) = Device::from_json(input) else {
+            return;
+        };
+        match self.node_mut(&device) {
+            Some(known) => known.libinput.extend(settings.clone()),
+            None => self.0.push(device),
+        }
+    }
+
+    /// Whether the device node `input` describes is one of these.
+    pub fn contains(&self, input: &Value) -> bool {
+        Device::from_json(input).is_some_and(|device| self.0.iter().any(|d| d.same_node(&device)))
+    }
+
+    /// Forget the device node `input` describes, which sway reports as
+    /// removed.
+    pub fn remove(&mut self, input: &Value) {
+        if let Some(device) = Device::from_json(input) {
+            if let Some(index) = self.0.iter().position(|d| d.same_node(&device)) {
+                self.0.remove(index);
+            }
+        }
     }
 
     fn identifiers(&self, input_type: &str) -> Vec<&str> {
@@ -92,8 +153,8 @@ impl SwayState {
     /// The settings, by device type, that every device of the type changed
     /// to between `self` and `new`: what a user does with `swaymsg input
     /// type:...` or by configuring their only device. Types whose devices
-    /// were added or removed in between are left out, since a device that
-    /// was just plugged in is no change the user made.
+    /// differ in between are left out, since a device that was just plugged
+    /// in is no change the user made.
     pub fn changes(&self, new: &SwayState) -> Vec<Change> {
         let types: BTreeSet<&str> = new.0.iter().map(|d| d.input_type.as_str()).collect();
         let mut changes = Vec::new();
@@ -113,35 +174,6 @@ impl SwayState {
             }
         }
         changes
-    }
-
-    /// Take the devices of every type whose devices were added or removed
-    /// between `self` and `new` as they are in `new`.
-    pub fn adopt_devices(&mut self, new: &SwayState) {
-        let types: BTreeSet<String> = self
-            .0
-            .iter()
-            .chain(&new.0)
-            .map(|d| d.input_type.clone())
-            .collect();
-        for input_type in types {
-            if self.identifiers(&input_type) != new.identifiers(&input_type) {
-                self.0.retain(|d| d.input_type != input_type);
-                self.0
-                    .extend(new.0.iter().filter(|d| d.input_type == input_type).cloned());
-            }
-        }
-    }
-
-    /// Whether the devices of the change's type, the same ones as in
-    /// `before`, still agree on its value.
-    pub fn still_holds(&self, before: &SwayState, change: &Change) -> bool {
-        let input_type = change.input_type.as_str();
-        self.identifiers(input_type) == before.identifiers(input_type)
-            && self
-                .common_settings(input_type)
-                .get(change.setting.as_str())
-                == Some(&&change.value)
     }
 }
 
@@ -255,27 +287,6 @@ mod tests {
     }
 
     #[test]
-    fn changes_after_adopting_plugged_in_devices_are_reported() {
-        let one = state(&[device("1:1:A", "pointer", json!({"tap": "disabled"}))]);
-        let two = |second: &str| {
-            state(&[
-                device("1:1:A", "pointer", json!({"tap": "disabled"})),
-                device("2:2:B", "pointer", json!({"tap": second})),
-            ])
-        };
-        let mut known = one;
-        known.adopt_devices(&two("enabled"));
-        assert!(known.changes(&two("enabled")).is_empty());
-        assert_eq!(
-            known.changes(&state(&[
-                device("1:1:A", "pointer", json!({"tap": "enabled"})),
-                device("2:2:B", "pointer", json!({"tap": "enabled"})),
-            ])),
-            [change("pointer", "tap", json!("enabled"))]
-        );
-    }
-
-    #[test]
     fn devices_sharing_an_identifier_are_all_kept() {
         let mouse = |relative: &str, absolute: &str| {
             state(&[
@@ -345,18 +356,73 @@ mod tests {
         );
     }
 
+    /// An event's device replaces the node it describes and tells which of
+    /// its settings changed; a node sharing the identifier but supporting
+    /// other settings is left alone.
     #[test]
-    fn a_change_still_holds_until_the_devices_change_it_or_change() {
-        let pads = |tap: &str| state(&[device("1:1:Pad", "touchpad", json!({"tap": tap}))]);
-        let before = pads("enabled");
-        let tap = change("touchpad", "tap", json!("enabled"));
-        assert!(pads("enabled").still_holds(&before, &tap));
-        assert!(!pads("disabled").still_holds(&before, &tap));
-        let plugged = state(&[
-            device("1:1:Pad", "touchpad", json!({"tap": "enabled"})),
-            device("2:2:Pad", "touchpad", json!({"tap": "enabled"})),
-        ]);
-        assert!(!plugged.still_holds(&before, &tap));
+    fn an_event_updates_its_node_and_reports_what_changed() {
+        let relative = |speed: f64, scroll: &str| {
+            device(
+                "2:19:VMMouse",
+                "pointer",
+                json!({"accel_speed": speed, "natural_scroll": scroll}),
+            )
+        };
+        let absolute =
+            |scroll: &str| device("2:19:VMMouse", "pointer", json!({"natural_scroll": scroll}));
+        let mut known = state(&[relative(0.0, "disabled"), absolute("disabled")]);
+        let changed = known.update(&relative(0.5, "disabled"));
+        assert_eq!(Value::Object(changed), json!({"accel_speed": 0.5}));
+        assert_eq!(
+            known,
+            state(&[relative(0.5, "disabled"), absolute("disabled")])
+        );
+        let changed = known.update(&absolute("enabled"));
+        assert_eq!(Value::Object(changed), json!({"natural_scroll": "enabled"}));
+        assert_eq!(
+            known,
+            state(&[relative(0.5, "disabled"), absolute("enabled")])
+        );
+        assert!(known.update(&absolute("enabled")).is_empty());
+    }
+
+    /// The daemon's own change is set on the baseline without the changes
+    /// the user made to other settings of the same device.
+    #[test]
+    fn setting_some_settings_keeps_the_others() {
+        let pad = |tap: &str, speed: f64| {
+            device(
+                "1:1:Pad",
+                "touchpad",
+                json!({"tap": tap, "accel_speed": speed}),
+            )
+        };
+        let mut known = state(&[pad("disabled", 0.0)]);
+        let mut latest = known.clone();
+        // The user enables tapping; then the daemon sets the speed.
+        latest.update(&pad("enabled", 0.0));
+        let own = latest.update(&pad("enabled", 0.5));
+        assert_eq!(Value::Object(own.clone()), json!({"accel_speed": 0.5}));
+        known.set(&pad("enabled", 0.5), &own);
+        assert_eq!(known, state(&[pad("disabled", 0.5)]));
+        assert_eq!(
+            known.changes(&latest),
+            [change("touchpad", "tap", json!("enabled"))]
+        );
+    }
+
+    #[test]
+    fn added_and_removed_devices_join_and_leave_the_state() {
+        let a = device("1:1:A", "pointer", json!({"accel_speed": 0.5}));
+        let b = device("2:2:B", "pointer", json!({"accel_speed": 0.0}));
+        let mut known = state(std::slice::from_ref(&a));
+        assert_eq!(Value::Object(known.update(&b)), json!({"accel_speed": 0.0}));
+        assert_eq!(known, state(&[a.clone(), b.clone()]));
+        known.remove(&a);
+        assert_eq!(known, state(&[b]));
+        known.remove(&a);
+        known.set(&a, &serde_json::Map::new());
+        assert_eq!(known.identifiers("pointer"), ["1:1:A", "2:2:B"]);
     }
 
     #[test]

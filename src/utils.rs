@@ -105,13 +105,8 @@ pub fn run_commands(commands: &[String]) -> Fallible<()> {
 
 /// An event from sway, as far as the daemon cares.
 pub enum SwayEvent {
-    /// An input device was configured. What the event reports isn't kept:
-    /// by the time it is read it may be out of date.
-    Input,
-    /// An input device was added; its GET_INPUTS object.
-    DeviceAdded(Value),
-    /// An input device was removed.
-    DeviceRemoved,
+    /// Something about an input device changed.
+    Input(InputEvent),
     /// Outputs were connected, disconnected or changed.
     Output,
     /// A tick sent with `swaymsg -t send_tick`, with its payload.
@@ -121,10 +116,34 @@ pub enum SwayEvent {
     Other,
 }
 
-/// sway's input, output, tick and workspace events. Subscribed to over a
-/// connection of its own, so that input events swayipc's `Input` can't
-/// decode (devices without vendor or product ids) still get through.
-pub fn subscribe_to_events() -> Fallible<impl Iterator<Item = Fallible<SwayEvent>>> {
+/// An input event: what changed, the device as sway reports it at the
+/// moment it sent the event, and the request id of the command that caused
+/// it, if the command had one.
+#[derive(Debug)]
+pub struct InputEvent {
+    pub change: String,
+    pub device: Value,
+    pub request_id: Option<String>,
+}
+
+impl InputEvent {
+    /// Whether one of the daemon's own commands caused the event.
+    pub fn is_own(&self) -> bool {
+        self.request_id.as_deref().is_some_and(ipc::is_own_request)
+    }
+}
+
+/// sway's input devices, and its input, output, tick and workspace events
+/// from then on. Subscribed to over a connection of its own, so that input
+/// events swayipc's `Input` can't decode (devices without vendor or
+/// product ids) still get through.
+///
+/// The devices are asked for on the subscribed connection itself: sway
+/// answers in turn with its events, so the reply describes the devices
+/// after every event before it, and the events that follow it are the
+/// changes made since. The events before the reply are left out.
+pub fn subscribe_to_events(
+) -> Fallible<(Vec<Value>, impl Iterator<Item = Fallible<SwayEvent>> + Send)> {
     let events = r#"["input", "output", "tick", "workspace"]"#;
     let mut stream: UnixStream = SwayConnection::new()?.into();
     stream.write_all(&CommandType::Subscribe.encode_with(events))?;
@@ -132,19 +151,27 @@ pub fn subscribe_to_events() -> Fallible<impl Iterator<Item = Fallible<SwayEvent
     if !reply.success {
         return Err(SwayError::SubscriptionFailed(events.to_string()));
     }
-    Ok(std::iter::from_fn(move || {
+    stream.write_all(&CommandType::GetInputs.encode())?;
+    let inputs = loop {
+        let (kind, payload) = receive_message(&mut stream)?;
+        if kind == u32::from(CommandType::GetInputs) {
+            break CommandType::GetInputs.decode((kind, payload))?;
+        }
+    };
+    let events = std::iter::from_fn(move || {
         Some(receive_message(&mut stream).map(|(kind, payload)| decode_event(kind, &payload)))
-    }))
+    });
+    Ok((inputs, events))
 }
 
 fn decode_event(kind: u32, payload: &[u8]) -> SwayEvent {
     let mut payload: Value = serde_json::from_slice(payload).unwrap_or_default();
     match kind {
-        INPUT_EVENT if payload["change"] == "added" => {
-            SwayEvent::DeviceAdded(payload["input"].take())
-        }
-        INPUT_EVENT if payload["change"] == "removed" => SwayEvent::DeviceRemoved,
-        INPUT_EVENT => SwayEvent::Input,
+        INPUT_EVENT => SwayEvent::Input(InputEvent {
+            change: str_field(&payload, "change").to_string(),
+            request_id: payload["request_id"].as_str().map(String::from),
+            device: payload["input"].take(),
+        }),
         OUTPUT_EVENT => SwayEvent::Output,
         // The tick sent to every new subscriber is no reload.
         TICK_EVENT if payload["first"] == false => match payload["payload"].as_str() {

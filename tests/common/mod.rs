@@ -97,8 +97,20 @@ struct State {
     /// one.
     ipc: Ipc,
     request_ids_seen: usize,
+    /// The mirroring owner's ticks marking its own changes, so far.
+    own_changes_begun: usize,
+    own_changes_ended: usize,
     /// The request id of the command being run, if it has one.
     request_id: Option<String>,
+    /// Whether the mirroring fences the daemon sends are held back, and the
+    /// tick events held so far.
+    hold_fences: bool,
+    held_fences: Vec<String>,
+    /// Daemon commands to fail, the first `times` times they come.
+    faults: Vec<Fault>,
+    /// User commands to run just before a daemon command starting with
+    /// the given prefix, as if the user ran them that moment.
+    interjections: Vec<(String, String)>,
 }
 
 /// Whether the stand-in sway has Regolith's request ids
@@ -108,6 +120,24 @@ pub enum Ipc {
     RequestIds,
     Plain,
 }
+
+/// How a daemon command fails.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum FaultKind {
+    /// The connection breaks before sway replies.
+    Disconnect,
+    /// sway replies that the command failed.
+    Refuse,
+}
+
+struct Fault {
+    prefix: String,
+    kind: FaultKind,
+    times: usize,
+}
+
+/// The payload prefix of the mirroring owner's ticks.
+const MIRROR_TICK: &str = "regolith-inputd:mirror:";
 
 /// The payload prefix of the source switcher's fence ticks.
 const SWITCHER_FENCE: &str = "regolith-inputd:sources:";
@@ -175,6 +205,16 @@ impl State {
             event["request_id"] = json!(request_id);
         }
         self.emit(INPUT_EVENT, "input", &event.to_string());
+    }
+
+    /// The fault planned for daemon command `cmd`, if any.
+    fn fault_for(&mut self, cmd: &str) -> Option<FaultKind> {
+        let fault = self
+            .faults
+            .iter_mut()
+            .find(|f| f.times > 0 && cmd.starts_with(&f.prefix))?;
+        fault.times -= 1;
+        Some(fault.kind)
     }
 
     /// Run the libinput part of an `input` command, as sway does: set the
@@ -343,7 +383,13 @@ impl FakeSway {
             fenced_changes: 0,
             ipc,
             request_ids_seen: 0,
+            own_changes_begun: 0,
+            own_changes_ended: 0,
             request_id: None,
+            hold_fences: false,
+            held_fences: Vec::new(),
+            faults: Vec::new(),
+            interjections: Vec::new(),
         }));
         let (recorded, flag, shared) = (commands.clone(), subscribed.clone(), state.clone());
         thread::spawn(move || {
@@ -400,15 +446,19 @@ impl FakeSway {
         state.emit(WORKSPACE_EVENT, "workspace", &event);
     }
 
-    /// Run an `input` command the way the user does with swaymsg, or the
-    /// way a reload resets a device: in sway, not from the daemon.
+    /// Run an `input` command the way the user does with swaymsg: in sway,
+    /// not from the daemon.
     pub fn user_command(&self, cmd: &str) {
         self.state.lock().unwrap().run(cmd);
     }
 
-    /// How many commands came with a request id.
-    pub fn request_ids_seen(&self) -> usize {
-        self.state.lock().unwrap().request_ids_seen
+    /// Run a command list the way the user does with swaymsg: sway runs
+    /// the commands one after the other, before reading anything else.
+    pub fn user_command_list(&self, cmds: &[&str]) {
+        let mut state = self.state.lock().unwrap();
+        for cmd in cmds {
+            state.run(cmd);
+        }
     }
 
     /// Close every subscribed client's connection, as when sway goes away.
@@ -417,6 +467,99 @@ impl FakeSway {
         for (stream, _) in state.subscribers.drain(..) {
             let _ = stream.shutdown(std::net::Shutdown::Both);
         }
+    }
+
+    /// Reload as sway does: reset the devices with `resets`, then send the
+    /// workspace "reload" event, all before reading anything from a client.
+    pub fn reload(&self, resets: &[&str]) {
+        let mut state = self.state.lock().unwrap();
+        for reset in resets {
+            state.run(reset);
+        }
+        let event = json!({"change": "reload", "current": null, "old": null}).to_string();
+        state.emit(WORKSPACE_EVENT, "workspace", &event);
+    }
+
+    /// Hold back the mirroring fences the daemon sends from now on, so that
+    /// the changes before them stay unhandled until [`FakeSway::release_fences`].
+    pub fn hold_fences(&self) {
+        self.state.lock().unwrap().hold_fences = true;
+    }
+
+    /// Wait until the daemon has sent `n` fences that are held back.
+    pub fn wait_for_held_fences(&self, n: usize) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while self.state.lock().unwrap().held_fences.len() < n {
+            assert!(
+                Instant::now() < deadline,
+                "the daemon sent no fence; sway got {:?}",
+                self.commands()
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Send the fences held back, and stop holding them.
+    pub fn release_fences(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.hold_fences = false;
+        for event in std::mem::take(&mut state.held_fences) {
+            state.emit(TICK_EVENT, "tick", &event);
+        }
+    }
+
+    /// On a sway without request ids, wait until the daemon has marked the
+    /// end of every change of its own it began: a user change made after
+    /// that is never taken for the daemon's.
+    pub fn wait_for_own_changes_done(&self) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let state = self.state.lock().unwrap();
+            if state.own_changes_begun == state.own_changes_ended {
+                return;
+            }
+            drop(state);
+            assert!(
+                Instant::now() < deadline,
+                "the daemon's own changes never ended"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Device `identifier` as sway reports it now.
+    pub fn device(&self, identifier: &str) -> Value {
+        let state = self.state.lock().unwrap();
+        let inputs = state.inputs.as_array().unwrap();
+        inputs
+            .iter()
+            .find(|i| i["identifier"] == identifier)
+            .unwrap()
+            .clone()
+    }
+
+    /// How many commands came with a request id.
+    pub fn request_ids_seen(&self) -> usize {
+        self.state.lock().unwrap().request_ids_seen
+    }
+
+    /// Fail the daemon's next `times` commands that start with `prefix`.
+    pub fn fail_daemon_command(&self, prefix: &str, kind: FaultKind, times: usize) {
+        self.state.lock().unwrap().faults.push(Fault {
+            prefix: prefix.to_string(),
+            kind,
+            times,
+        });
+    }
+
+    /// Run `user_cmd` as the user, just before sway runs the daemon's next
+    /// command that starts with `prefix`.
+    pub fn interject(&self, prefix: &str, user_cmd: &str) {
+        self.state
+            .lock()
+            .unwrap()
+            .interjections
+            .push((prefix.to_string(), user_cmd.to_string()));
     }
 
     /// Send an input event about `input`, as sway does for a device that is
@@ -616,8 +759,9 @@ impl FakeSway {
         None
     }
 
-    /// Wait until the daemon has applied its settings at startup: it
-    /// subscribes to sway's input events only after that.
+    /// Wait until the daemon has applied its settings at startup and its
+    /// mirroring owner has read sway's devices, on the connection it gets
+    /// sway's events on: changes from then on reach it as events.
     pub fn wait_for_startup(&self) {
         let deadline = Instant::now() + Duration::from_secs(10);
         while !*self.subscribed.lock().unwrap() {
@@ -637,6 +781,8 @@ fn serve(
     subscribed: Arc<Mutex<bool>>,
     state: Arc<Mutex<State>>,
 ) {
+    // The events this connection subscribed to.
+    let mut subscription: Vec<String> = Vec::new();
     loop {
         let mut header = [0u8; 14];
         if stream.read_exact(&mut header).is_err() {
@@ -671,6 +817,29 @@ fn serve(
                     (command, request["request_id"].as_str().map(String::from))
                 };
                 recorded.lock().unwrap().push(command.clone());
+                match state.fault_for(&command) {
+                    Some(FaultKind::Disconnect) => return,
+                    Some(FaultKind::Refuse) => {
+                        let refused = r#"[{"success": false, "error": "refused"}]"#;
+                        if stream.write_all(&message(kind, refused)).is_err() {
+                            return;
+                        }
+                        continue;
+                    }
+                    None => {}
+                }
+                let interjected: Vec<String> = state
+                    .interjections
+                    .iter()
+                    .filter(|(prefix, _)| command.starts_with(prefix.as_str()))
+                    .map(|(_, user)| user.clone())
+                    .collect();
+                state
+                    .interjections
+                    .retain(|(prefix, _)| !command.starts_with(prefix.as_str()));
+                for user in interjected {
+                    state.run(&user);
+                }
                 state.request_id = request_id;
                 // A command list runs each of its commands.
                 let ok = command
@@ -683,26 +852,6 @@ fn serve(
                     r#"[{"success": false, "error": "keymap refused"}]"#.to_string()
                 }
             }
-            SUBSCRIBE => {
-                let events: Vec<String> = serde_json::from_str(&payload).unwrap();
-                if let Ok(events_stream) = stream.try_clone() {
-                    state.subscribers.push((events_stream, events));
-                }
-                *subscribed.lock().unwrap() = true;
-                r#"{"success": true}"#.to_string()
-            }
-            SEND_TICK => {
-                if payload.starts_with(SWITCHER_FENCE) {
-                    state.fenced_changes = state.keymap_changes;
-                }
-                let event = json!({"first": false, "payload": payload}).to_string();
-                state.emit(TICK_EVENT, "tick", &event);
-                r#"{"success": true}"#.to_string()
-            }
-            GET_TREE => {
-                state.tree_requests += 1;
-                "[]".to_string()
-            }
             GET_VERSION => {
                 let mut version = json!({"human_readable": "1.11", "variant": "sway",
                                          "major": 1, "minor": 11, "patch": 0});
@@ -711,7 +860,47 @@ fn serve(
                 }
                 version.to_string()
             }
-            GET_INPUTS => state.inputs.to_string(),
+            SUBSCRIBE => {
+                let events: Vec<String> = serde_json::from_str(&payload).unwrap();
+                if let Ok(events_stream) = stream.try_clone() {
+                    state.subscribers.push((events_stream, events.clone()));
+                }
+                subscription = events;
+                r#"{"success": true}"#.to_string()
+            }
+            SEND_TICK => {
+                if payload.starts_with(SWITCHER_FENCE) {
+                    state.fenced_changes = state.keymap_changes;
+                }
+                if payload.starts_with(MIRROR_TICK) && payload.ends_with(":own:begin") {
+                    state.own_changes_begun += 1;
+                }
+                if payload.starts_with(MIRROR_TICK) && payload.ends_with(":own:end") {
+                    state.own_changes_ended += 1;
+                }
+                let event = json!({"first": false, "payload": payload}).to_string();
+                if state.hold_fences
+                    && payload.starts_with(MIRROR_TICK)
+                    && payload.contains(":fence:")
+                {
+                    state.held_fences.push(event);
+                } else {
+                    state.emit(TICK_EVENT, "tick", &event);
+                }
+                r#"{"success": true}"#.to_string()
+            }
+            GET_TREE => {
+                state.tree_requests += 1;
+                "[]".to_string()
+            }
+            GET_INPUTS => {
+                // The mirroring owner reads the devices on its subscribed
+                // connection once it is ready.
+                if subscription.iter().any(|e| e == "workspace") {
+                    *subscribed.lock().unwrap() = true;
+                }
+                state.inputs.to_string()
+            }
             GET_OUTPUTS => {
                 state.output_requests += 1;
                 state.outputs.to_string()
@@ -823,21 +1012,6 @@ const FAKE_IBUS: [(&str, &str); 4] = [
 ];
 
 impl Daemon {
-    /// Wait up to `timeout` for the daemon to exit; its exit status, if it
-    /// did.
-    pub fn wait_for_exit(&mut self, timeout: Duration) -> Option<std::process::ExitStatus> {
-        let deadline = Instant::now() + timeout;
-        loop {
-            if let Some(status) = self.child.try_wait().unwrap() {
-                return Some(status);
-            }
-            if Instant::now() > deadline {
-                return None;
-            }
-            thread::sleep(Duration::from_millis(50));
-        }
-    }
-
     /// Whether the daemon process is still running.
     pub fn is_running(&mut self) -> bool {
         self.child.try_wait().unwrap().is_none()
@@ -886,6 +1060,21 @@ impl Daemon {
             Rules::default(),
             ipc,
         )
+    }
+
+    /// Wait up to `timeout` for the daemon to exit; its exit status, if it
+    /// did.
+    pub fn wait_for_exit(&mut self, timeout: Duration) -> Option<std::process::ExitStatus> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                return Some(status);
+            }
+            if Instant::now() > deadline {
+                return None;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
     }
 
     /// Like `start`, in a Wayland session with stand-in IBus programs in

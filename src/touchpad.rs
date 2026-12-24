@@ -249,6 +249,15 @@ impl InputHandler for TouchpadHandler {
     fn sway_input_type(&self) -> Option<&str> {
         Some(self.pointer_type())
     }
+    fn mirrored_key(&self, setting: &str) -> Option<&'static str> {
+        match setting {
+            "send_events" => Some("send-events"),
+            "tap" => Some("tap-to-click"),
+            "tap_drag" => Some("tap-and-drag"),
+            "tap_drag_lock" => Some("tap-and-drag-lock"),
+            _ => self.pointer_mirrored_key(setting),
+        }
+    }
     fn sync_gsettings(&self, setting: &str, value: &Value) -> Result<(), Box<dyn Error>> {
         let settings = self.settings();
         match setting {

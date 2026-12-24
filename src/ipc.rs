@@ -9,6 +9,7 @@
 //! has said it knows it.
 
 use crate::utils::receive_message;
+use log::info;
 use serde_json::{json, Value};
 use std::io::Write;
 use std::os::unix::net::UnixStream;
@@ -18,6 +19,7 @@ use swayipc::{CommandOutcome, Connection as SwayConnection, Fallible, MAGIC};
 
 const RUN_COMMAND: u32 = 0;
 const GET_VERSION: u32 = 7;
+const SEND_TICK: u32 = 10;
 const RUN_COMMAND_WITH_ID: u32 = 200;
 
 /// The prefix of the daemon's request ids, if sway supports them.
@@ -35,6 +37,11 @@ pub fn detect_request_ids() -> Fallible<bool> {
     let prefix = supported.then(|| format!("regolith-inputd:{}:", std::process::id()));
     let _ = REQUEST_IDS.set(prefix);
     Ok(supported)
+}
+
+/// Whether `request_id`, from an input event, is one of the daemon's own.
+pub fn is_own_request(request_id: &str) -> bool {
+    matches!(REQUEST_IDS.get(), Some(Some(prefix)) if request_id.starts_with(prefix.as_str()))
 }
 
 /// A connection to sway for commands and ticks. After a failure it
@@ -73,6 +80,19 @@ impl Connection {
             _ => self.request(RUN_COMMAND, commands)?,
         };
         Ok(outcomes.into_iter().map(CommandOutcome::decode).collect())
+    }
+
+    /// Send a tick with `payload` to sway's tick subscribers. sway sends
+    /// the tick event before it replies.
+    pub fn send_tick(&mut self, payload: &str) -> Fallible<()> {
+        let reply: swayipc::Success = self.request(SEND_TICK, payload)?;
+        if !reply.success {
+            info!("sway refused the tick {payload:?}");
+            return Err(swayipc::Error::CommandFailed(format!(
+                "send_tick {payload}"
+            )));
+        }
+        Ok(())
     }
 }
 

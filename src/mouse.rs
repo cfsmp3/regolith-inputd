@@ -155,6 +155,12 @@ impl InputHandler for MouseHandler {
     fn sway_input_type(&self) -> Option<&str> {
         Some(self.pointer_type())
     }
+    fn mirrored_key(&self, setting: &str) -> Option<&'static str> {
+        match setting {
+            "left_handed" => Some("left-handed"),
+            _ => self.pointer_mirrored_key(setting),
+        }
+    }
     fn sync_gsettings(&self, setting: &str, value: &Value) -> Result<(), Box<dyn Error>> {
         match setting {
             "left_handed" => set_enabled_if_changed(self.settings(), "left-handed", value),
