@@ -20,8 +20,10 @@ const RUN_COMMAND: u32 = 0;
 const SUBSCRIBE: u32 = 2;
 const GET_OUTPUTS: u32 = 3;
 const GET_TREE: u32 = 4;
+const GET_VERSION: u32 = 7;
 const SEND_TICK: u32 = 10;
 const GET_INPUTS: u32 = 100;
+const RUN_COMMAND_WITH_ID: u32 = 200;
 const OUTPUT_EVENT: u32 = 0x8000_0001;
 const WORKSPACE_EVENT: u32 = 0x8000_0000;
 const WINDOW_EVENT: u32 = 0x8000_0003;
@@ -58,6 +60,11 @@ const OUTPUTS: &str = r#"[{"name": "eDP-1", "active": true, "power": true}]"#;
 /// starts on the first layout, and `xkb_switch_layout` switches layouts.
 /// Each change is sent to the subscribed clients as an input event, and
 /// `send_tick` requests come back as tick events.
+///
+/// With [`Ipc::RequestIds`] it is Regolith's sway: it runs
+/// RUN_COMMAND_WITH_ID messages and puts their request id on the input
+/// events they cause. With [`Ipc::Plain`] it has no request ids, like
+/// upstream sway.
 pub struct FakeSway {
     commands: Arc<Mutex<Vec<String>>>,
     subscribed: Arc<Mutex<bool>>,
@@ -86,6 +93,20 @@ struct State {
     /// many of them came before the source switcher's latest fence tick.
     keymap_changes: u64,
     fenced_changes: u64,
+    /// Whether this sway has request ids, and how many commands came with
+    /// one.
+    ipc: Ipc,
+    request_ids_seen: usize,
+    /// The request id of the command being run, if it has one.
+    request_id: Option<String>,
+}
+
+/// Whether the stand-in sway has Regolith's request ids
+/// (60-ipc-request-id).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Ipc {
+    RequestIds,
+    Plain,
 }
 
 /// The payload prefix of the source switcher's fence ticks.
@@ -146,9 +167,14 @@ impl State {
             .filter(|i| i["type"] == "keyboard")
     }
 
+    /// Send an input event, with the request id of the command being run
+    /// if it has one, as Regolith's sway does.
     fn input_event(&mut self, change: &str, input: &Value) {
-        let event = json!({"change": change, "input": input}).to_string();
-        self.emit(INPUT_EVENT, "input", &event);
+        let mut event = json!({"change": change, "input": input});
+        if let Some(request_id) = &self.request_id {
+            event["request_id"] = json!(request_id);
+        }
+        self.emit(INPUT_EVENT, "input", &event.to_string());
     }
 
     /// Run the libinput part of an `input` command, as sway does: set the
@@ -202,8 +228,7 @@ impl State {
             }
         }
         for kbd in changed {
-            let event = json!({"change": "xkb_layout", "input": kbd}).to_string();
-            self.emit(INPUT_EVENT, "input", &event);
+            self.input_event("xkb_layout", &kbd);
         }
     }
 
@@ -239,8 +264,7 @@ impl State {
         }
         self.keymap_changes += 1;
         for kbd in changed {
-            let event = json!({"change": "xkb_keymap", "input": kbd}).to_string();
-            self.emit(INPUT_EVENT, "input", &event);
+            self.input_event("xkb_keymap", &kbd);
         }
     }
 
@@ -296,7 +320,13 @@ impl State {
 }
 
 impl FakeSway {
-    fn start(socket: &Path, inputs: &str, outputs: &str, rules: Option<&str>) -> FakeSway {
+    fn start(
+        socket: &Path,
+        inputs: &str,
+        outputs: &str,
+        rules: Option<&str>,
+        ipc: Ipc,
+    ) -> FakeSway {
         let listener = UnixListener::bind(socket).unwrap();
         let commands = Arc::new(Mutex::new(Vec::new()));
         let subscribed = Arc::new(Mutex::new(false));
@@ -311,6 +341,9 @@ impl FakeSway {
             rules: rules_from(rules),
             keymap_changes: 0,
             fenced_changes: 0,
+            ipc,
+            request_ids_seen: 0,
+            request_id: None,
         }));
         let (recorded, flag, shared) = (commands.clone(), subscribed.clone(), state.clone());
         thread::spawn(move || {
@@ -344,8 +377,7 @@ impl FakeSway {
             }
             state.keymap_changes += 1;
             for kbd in changed {
-                let event = json!({"change": "xkb_keymap", "input": kbd}).to_string();
-                state.emit(INPUT_EVENT, "input", &event);
+                state.input_event("xkb_keymap", &kbd);
             }
         }
         state.emit(TICK_EVENT, "tick", &event);
@@ -372,6 +404,11 @@ impl FakeSway {
     /// way a reload resets a device: in sway, not from the daemon.
     pub fn user_command(&self, cmd: &str) {
         self.state.lock().unwrap().run(cmd);
+    }
+
+    /// How many commands came with a request id.
+    pub fn request_ids_seen(&self) -> usize {
+        self.state.lock().unwrap().request_ids_seen
     }
 
     /// Close every subscribed client's connection, as when sway goes away.
@@ -616,9 +653,30 @@ fn serve(
         // (which is what a fence relies on).
         let mut state = state.lock().unwrap();
         let reply = match kind {
-            RUN_COMMAND => {
-                recorded.lock().unwrap().push(payload.clone());
-                let ok = state.run(&payload);
+            RUN_COMMAND | RUN_COMMAND_WITH_ID => {
+                let (command, request_id) = if kind == RUN_COMMAND {
+                    (payload.clone(), None)
+                } else if state.ipc == Ipc::Plain {
+                    // A sway without request ids doesn't reply to a message
+                    // type it doesn't know.
+                    recorded
+                        .lock()
+                        .unwrap()
+                        .push(format!("unknown message type {kind}: {payload}"));
+                    continue;
+                } else {
+                    state.request_ids_seen += 1;
+                    let request: Value = serde_json::from_str(&payload).unwrap();
+                    let command = request["command"].as_str().unwrap().to_string();
+                    (command, request["request_id"].as_str().map(String::from))
+                };
+                recorded.lock().unwrap().push(command.clone());
+                state.request_id = request_id;
+                // A command list runs each of its commands.
+                let ok = command
+                    .split("; ")
+                    .fold(true, |ok, single| state.run(single) && ok);
+                state.request_id = None;
                 if ok {
                     r#"[{"success": true}]"#.to_string()
                 } else {
@@ -644,6 +702,14 @@ fn serve(
             GET_TREE => {
                 state.tree_requests += 1;
                 "[]".to_string()
+            }
+            GET_VERSION => {
+                let mut version = json!({"human_readable": "1.11", "variant": "sway",
+                                         "major": 1, "minor": 11, "patch": 0});
+                if state.ipc == Ipc::RequestIds {
+                    version["extensions"] = json!(["request_id"]);
+                }
+                version.to_string()
             }
             GET_INPUTS => state.inputs.to_string(),
             GET_OUTPUTS => {
@@ -796,7 +862,30 @@ impl Daemon {
         inputs: &str,
         outputs: &str,
     ) -> (FakeSway, Daemon) {
-        Daemon::spawn(name, keyfile, inputs, outputs, None, None, Rules::default())
+        Daemon::spawn(
+            name,
+            keyfile,
+            inputs,
+            outputs,
+            None,
+            None,
+            Rules::default(),
+            Ipc::RequestIds,
+        )
+    }
+
+    /// Like `start_with_inputs`, on a sway with or without request ids.
+    pub fn start_with_ipc(name: &str, keyfile: &str, inputs: &str, ipc: Ipc) -> (FakeSway, Daemon) {
+        Daemon::spawn(
+            name,
+            keyfile,
+            inputs,
+            OUTPUTS,
+            None,
+            None,
+            Rules::default(),
+            ipc,
+        )
     }
 
     /// Like `start`, in a Wayland session with stand-in IBus programs in
@@ -811,6 +900,7 @@ impl Daemon {
             Some(ibus),
             None,
             Rules::default(),
+            Ipc::RequestIds,
         )
     }
 
@@ -827,7 +917,16 @@ impl Daemon {
             daemon: Some(xkb_rules),
             sway: Some(xkb_rules),
         };
-        Daemon::spawn(name, keyfile, inputs, OUTPUTS, None, Some(bus), rules)
+        Daemon::spawn(
+            name,
+            keyfile,
+            inputs,
+            OUTPUTS,
+            None,
+            Some(bus),
+            rules,
+            Ipc::RequestIds,
+        )
     }
 
     /// Like `start_with_inputs`, with sway naming the keymaps' layouts after
@@ -844,9 +943,19 @@ impl Daemon {
             daemon: None,
             sway: Some(sway_rules),
         };
-        Daemon::spawn(name, keyfile, inputs, OUTPUTS, None, None, rules)
+        Daemon::spawn(
+            name,
+            keyfile,
+            inputs,
+            OUTPUTS,
+            None,
+            None,
+            rules,
+            Ipc::RequestIds,
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn spawn(
         name: &str,
         keyfile: &str,
@@ -855,6 +964,7 @@ impl Daemon {
         ibus: Option<Ibus>,
         session_bus: Option<&SessionBus>,
         rules: Rules,
+        ipc: Ipc,
     ) -> (FakeSway, Daemon) {
         let dir = std::env::temp_dir().join(format!("inputd-test-{}-{name}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -875,7 +985,7 @@ impl Daemon {
         );
 
         let socket = dir.join("sway.sock");
-        let sway = FakeSway::start(&socket, inputs, outputs, rules.sway);
+        let sway = FakeSway::start(&socket, inputs, outputs, rules.sway, ipc);
         let mut command = Command::new(env!("CARGO_BIN_EXE_regolith-inputd"));
         command
             .env("SWAYSOCK", &socket)

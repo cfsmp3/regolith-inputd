@@ -7,10 +7,10 @@ use crate::utils;
 use gio::{prelude::SettingsExtManual, Settings};
 use log::info;
 
+use crate::ipc::Connection as SwayConnection;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::error::Error;
-use swayipc::Connection as SwayConnection;
 
 pub struct TouchpadHandler {
     settings: Settings,
@@ -228,7 +228,7 @@ impl InputHandler for TouchpadHandler {
     fn settings(&self) -> &Settings {
         &self.settings
     }
-    fn sway_connection(&mut self) -> &mut swayipc::Connection {
+    fn sway_connection(&mut self) -> &mut SwayConnection {
         &mut self.sway_connection
     }
     fn apply_all(&mut self) -> Result<(), Box<dyn Error>> {

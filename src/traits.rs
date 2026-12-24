@@ -1,3 +1,4 @@
+use crate::ipc::Connection as SwayConnection;
 use gio::prelude::SettingsExtManual;
 use gio::{traits::SettingsExt, Settings};
 use glib::{FromVariant, ToVariant};
@@ -7,7 +8,7 @@ use std::collections::BTreeSet;
 use std::error::Error;
 use std::sync::mpsc::Sender;
 use std::sync::Mutex;
-use swayipc::{ClickMethod, Connection as SwayConnection, EnabledOrDisabled, SendEvents};
+use swayipc::{ClickMethod, EnabledOrDisabled, SendEvents};
 
 use crate::Message;
 

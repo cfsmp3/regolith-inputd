@@ -6,6 +6,7 @@
 //! lock, middle-click emulation) are applied to each trackball by its
 //! identifier, which wins over sway's type commands.
 
+use crate::ipc::Connection as SwayConnection;
 use crate::quoting::input_device;
 use crate::traits::{
     sway_accel_profile, InputHandler, PrimitiveToSwayType, SwayTypeToPrimitive, ACCEL_PROFILE_SET,
@@ -18,7 +19,6 @@ use log::info;
 use serde_json::Value;
 use std::error::Error;
 use std::sync::mpsc::Sender;
-use swayipc::Connection as SwayConnection;
 
 const TRACKBALL_SCHEMA: &str = "org.gnome.desktop.peripherals.trackball";
 const MOUSE_SCHEMA: &str = "org.gnome.desktop.peripherals.mouse";

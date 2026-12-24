@@ -7,6 +7,8 @@ use swayipc::{
     CommandType, Connection as SwayConnection, Error as SwayError, Fallible, Input, Success, MAGIC,
 };
 
+use crate::ipc;
+
 const WORKSPACE_EVENT: u32 = 0x8000_0000;
 const OUTPUT_EVENT: u32 = 0x8000_0001;
 const TICK_EVENT: u32 = 0x8000_0007;
@@ -78,7 +80,7 @@ pub fn offers(device: &Value, setting: &str) -> bool {
 
 /// Run `commands` as one command list, so no other client's command can come
 /// between them. A command sway rejects is logged; the others still run.
-pub fn run_command_list(connection: &mut SwayConnection, commands: &[String]) -> Fallible<()> {
+pub fn run_command_list(connection: &mut ipc::Connection, commands: &[String]) -> Fallible<()> {
     if commands.is_empty() {
         return Ok(());
     }
@@ -98,7 +100,7 @@ pub fn run_commands(commands: &[String]) -> Fallible<()> {
     if commands.is_empty() {
         return Ok(());
     }
-    run_command_list(&mut SwayConnection::new()?, commands)
+    run_command_list(&mut ipc::Connection::new()?, commands)
 }
 
 /// An event from sway, as far as the daemon cares.

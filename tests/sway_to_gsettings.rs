@@ -5,7 +5,7 @@
 
 mod common;
 
-use common::{change, Daemon};
+use common::{change, Daemon, Ipc};
 use serde_json::json;
 use std::thread;
 use std::time::Duration;
@@ -525,4 +525,27 @@ fn losing_sways_events_exits() {
         status.is_some_and(|s| !s.success()),
         "the daemon didn't exit with a failure: {status:?}"
     );
+}
+
+/// The daemon's commands carry a request id only on a sway that has them,
+/// and it sends a sway without them only messages it knows.
+#[test]
+fn request_ids_are_used_only_where_sway_has_them() {
+    for ipc in [Ipc::RequestIds, Ipc::Plain] {
+        let name = format!("sway-which-ipc-{ipc:?}");
+        let (sway, daemon) = Daemon::start_with_ipc(&name, KEYFILE, INPUTS, ipc);
+        sway.wait_for_startup();
+        let seen = sway.commands().len();
+        daemon.gsettings_set(TOUCHPAD, "natural-scroll", "false");
+        sway.wait_for(seen, "input type:touchpad natural_scroll");
+        assert_eq!(sway.request_ids_seen() > 0, ipc == Ipc::RequestIds);
+        assert!(
+            !sway
+                .commands()
+                .iter()
+                .any(|c| c.starts_with("unknown message type")),
+            "sway got {:?}",
+            sway.commands()
+        );
+    }
 }

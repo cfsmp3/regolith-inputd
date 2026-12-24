@@ -1,8 +1,8 @@
+use crate::ipc::Connection as SwayConnection;
 use crate::InputHandler;
 use gio::{prelude::SettingsExtManual, Settings};
 use log::{info, warn};
 use std::error::Error;
-use swayipc::Connection as SwayConnection;
 
 /// Hands GNOME's text scaling factor (Large Text) to sway, which scales its
 /// title and bar fonts by it, as i3 and i3bar do in the X11 session through

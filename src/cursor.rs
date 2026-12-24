@@ -1,9 +1,9 @@
+use crate::ipc::Connection as SwayConnection;
 use crate::quoting::{sway_argument, Unquotable};
 use crate::InputHandler;
 use gio::{prelude::SettingsExtManual, Settings};
 use log::{info, warn};
 use std::error::Error;
-use swayipc::Connection as SwayConnection;
 
 /// Mirrors GNOME's cursor theme and size to sway's seats.
 pub struct CursorHandler {

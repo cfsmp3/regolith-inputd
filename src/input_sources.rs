@@ -2,6 +2,7 @@ use crate::ibus_engines;
 pub use crate::ibus_engines::EngineLabel;
 pub(crate) use crate::ibus_engines::DEFAULT_LAYOUT;
 use crate::input_method::InputMethod;
+use crate::ipc::Connection as SwayConnection;
 use crate::quoting::{sway_argument, Unquotable};
 use crate::xkb_rules::XkbRules;
 use crate::{InputHandler, Message};
@@ -16,7 +17,6 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::mpsc::Sender;
 use std::sync::OnceLock;
-use swayipc::Connection as SwayConnection;
 
 /// The XKB protocol allows no more than four layouts in one keymap. GNOME
 /// splits the usable sources into groups that fit, and keeps the locale's
@@ -507,7 +507,7 @@ impl InputHandler for InputSourcesHandler {
     fn settings(&self) -> &Settings {
         &self.settings
     }
-    fn sway_connection(&mut self) -> &mut swayipc::Connection {
+    fn sway_connection(&mut self) -> &mut SwayConnection {
         &mut self.sway_connection
     }
     fn engine_list_changed(&mut self) -> Result<(), Box<dyn Error>> {

@@ -1,3 +1,4 @@
+use crate::ipc::Connection as SwayConnection;
 use crate::quoting::input_device;
 use crate::traits::{
     set_enabled_if_changed, InputHandler, PointerMethods, PrimitiveToSwayType, SwayTypeToPrimitive,
@@ -7,7 +8,6 @@ use gio::{prelude::SettingsExtManual, traits::SettingsExt, Settings};
 use log::info;
 use serde_json::Value;
 use std::error::Error;
-use swayipc::Connection as SwayConnection;
 pub struct MouseHandler {
     settings: Settings,
     sway_connection: SwayConnection,
@@ -133,7 +133,7 @@ impl InputHandler for MouseHandler {
     fn settings(&self) -> &Settings {
         &self.settings
     }
-    fn sway_connection(&mut self) -> &mut swayipc::Connection {
+    fn sway_connection(&mut self) -> &mut SwayConnection {
         &mut self.sway_connection
     }
     fn apply_all(&mut self) -> Result<(), Box<dyn Error>> {

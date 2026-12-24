@@ -3,6 +3,7 @@ mod cursor;
 mod ibus_engines;
 mod input_method;
 mod input_sources;
+mod ipc;
 mod keyboard;
 mod mouse;
 mod quoting;
@@ -351,6 +352,13 @@ impl SettingsManager {
         match ShortcutsHandler::new() {
             Some(shortcuts) => handlers.push(Box::new(shortcuts)),
             None => warn!("Media keys schema not found, keyboard shortcuts are not mirrored"),
+        }
+        // Before any command, so that all of them carry a request id if
+        // sway supports them.
+        match ipc::detect_request_ids() {
+            Ok(true) => info!("sway marks input events with request ids"),
+            Ok(false) => info!("sway has no request ids"),
+            Err(e) => warn!("Failed to ask sway for its IPC extensions: {e}"),
         }
         SettingsManager {
             handlers,
