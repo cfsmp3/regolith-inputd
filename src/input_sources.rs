@@ -517,11 +517,20 @@ impl InputHandler for InputSourcesHandler {
         let settings_sender = sender.clone();
         self.settings().connect_changed(None, move |_, key| {
             // The owner is gone only when the daemon is stopping.
-            let _ = settings_sender.send(Message::GSettingsChanged(index, key.to_string()));
+            let _ = settings_sender.send(Message::GSettingsChanged {
+                handler_index: index,
+                key: key.to_string(),
+            });
         });
         if let Some(engine_lists) = self.engine_lists.take() {
             engine_lists.attach(None, move |()| {
-                glib::Continue(sender.send(Message::EngineListChanged(index)).is_ok())
+                glib::Continue(
+                    sender
+                        .send(Message::EngineListChanged {
+                            handler_index: index,
+                        })
+                        .is_ok(),
+                )
             });
         }
     }

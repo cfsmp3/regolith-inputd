@@ -64,10 +64,11 @@ type Handlers = Vec<Box<dyn InputHandler + Send>>;
 
 /// What the owner of the handlers is told, in the order it happened.
 pub(crate) enum Message {
-    /// A key of the schema of handler `.0` changed in GSettings.
-    GSettingsChanged(usize, String),
-    /// IBus reported a new engine list, which handler `.0` follows.
-    EngineListChanged(usize),
+    /// A key of the schema of handler `handler_index` changed in GSettings.
+    GSettingsChanged { handler_index: usize, key: String },
+    /// IBus reported a new engine list, which handler `handler_index`
+    /// follows.
+    EngineListChanged { handler_index: usize },
     /// sway sent an input event about a device's configuration.
     SwayInput,
     /// sway reported a new input device; its GET_INPUTS object.
@@ -147,9 +148,11 @@ impl Owner {
                 },
             };
             match message {
-                Some(Message::GSettingsChanged(index, key)) => self.apply_change(index, &key),
-                Some(Message::EngineListChanged(index)) => {
-                    if let Err(e) = self.handlers[index].engine_list_changed() {
+                Some(Message::GSettingsChanged { handler_index, key }) => {
+                    self.apply_change(handler_index, &key)
+                }
+                Some(Message::EngineListChanged { handler_index }) => {
+                    if let Err(e) = self.handlers[handler_index].engine_list_changed() {
                         error!("{e}");
                     }
                 }

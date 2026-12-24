@@ -107,7 +107,10 @@ pub trait InputHandler {
     fn monitor_gsettings_change(&self, index: usize, sender: Sender<Message>) {
         self.settings().connect_changed(None, move |_, key| {
             // The owner is gone only when the daemon is stopping.
-            let _ = sender.send(Message::GSettingsChanged(index, key.to_string()));
+            let _ = sender.send(Message::GSettingsChanged {
+                handler_index: index,
+                key: key.to_string(),
+            });
         });
     }
 }

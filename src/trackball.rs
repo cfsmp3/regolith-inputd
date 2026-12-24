@@ -223,12 +223,18 @@ impl InputHandler for TrackballHandler {
         let mouse_sender = sender.clone();
         // The owner is gone only when the daemon is stopping.
         self.settings.connect_changed(None, move |_, key| {
-            let _ = sender.send(Message::GSettingsChanged(index, key.to_string()));
+            let _ = sender.send(Message::GSettingsChanged {
+                handler_index: index,
+                key: key.to_string(),
+            });
         });
         // A mouse profile can change what "default" means for trackballs.
         self.mouse_settings
             .connect_changed(Some("accel-profile"), move |_, _| {
-                let _ = mouse_sender.send(Message::GSettingsChanged(index, "accel-profile".into()));
+                let _ = mouse_sender.send(Message::GSettingsChanged {
+                    handler_index: index,
+                    key: "accel-profile".into(),
+                });
             });
     }
 }
