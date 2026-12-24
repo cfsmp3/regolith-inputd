@@ -374,6 +374,14 @@ impl FakeSway {
         self.state.lock().unwrap().run(cmd);
     }
 
+    /// Close every subscribed client's connection, as when sway goes away.
+    pub fn drop_subscribers(&self) {
+        let mut state = self.state.lock().unwrap();
+        for (stream, _) in state.subscribers.drain(..) {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        }
+    }
+
     /// Send an input event about `input`, as sway does for a device that is
     /// added or removed (`change` "added", "removed") or was configured
     /// ("libinput_config"). The devices sway reports don't change.
@@ -749,6 +757,21 @@ const FAKE_IBUS: [(&str, &str); 4] = [
 ];
 
 impl Daemon {
+    /// Wait up to `timeout` for the daemon to exit; its exit status, if it
+    /// did.
+    pub fn wait_for_exit(&mut self, timeout: Duration) -> Option<std::process::ExitStatus> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                return Some(status);
+            }
+            if Instant::now() > deadline {
+                return None;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+
     /// Whether the daemon process is still running.
     pub fn is_running(&mut self) -> bool {
         self.child.try_wait().unwrap().is_none()

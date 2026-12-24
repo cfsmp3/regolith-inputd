@@ -512,3 +512,17 @@ fn a_chained_reload_is_waited_for_from_its_own_tick() {
     assert_eq!(touchpad.changes(), Vec::<String>::new());
     assert_eq!(mouse.changes(), Vec::<String>::new());
 }
+
+/// Without sway's events the daemon can't mirror anything, so it exits for
+/// systemd to start it again rather than run on deaf.
+#[test]
+fn losing_sways_events_exits() {
+    let (sway, mut daemon) = Daemon::start_with_inputs("sway-lost-events", KEYFILE, INPUTS);
+    sway.wait_for_startup();
+    sway.drop_subscribers();
+    let status = daemon.wait_for_exit(Duration::from_secs(10));
+    assert!(
+        status.is_some_and(|s| !s.success()),
+        "the daemon didn't exit with a failure: {status:?}"
+    );
+}

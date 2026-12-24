@@ -154,6 +154,10 @@ fn decode_event(kind: u32, payload: &[u8]) -> SwayEvent {
     }
 }
 
+/// Run `action` until it succeeds, at most `max_retry` times more after
+/// the first failure. If it still fails, the process exits, so that
+/// systemd starts the daemon again: a thread left behind without sway would
+/// leave the daemon running but deaf.
 pub fn retry_action<F, T, E>(action: F, max_retry: usize, duration_before_retry: Duration) -> T
 where
     F: Fn() -> Result<T, E>,
@@ -165,8 +169,8 @@ where
             Ok(res) => break res,
             Err(e) => {
                 if retries_left == 0 {
-                    error!("{e}");
-                    panic!();
+                    error!("{e}; giving up after {} attempts, exiting", max_retry + 1);
+                    std::process::exit(1);
                 }
                 warn!("{e}");
                 retries_left -= 1;

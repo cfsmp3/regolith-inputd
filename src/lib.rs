@@ -382,6 +382,8 @@ impl SettingsManager {
     }
 
     /// Pass sway's input and output events and reloads on to the owner.
+    /// Without sway's events the daemon can't do its job, so it exits when
+    /// it loses them, and systemd starts it again.
     fn monitor_sway_events(sender: Sender<Message>) {
         let events = utils::retry_action(utils::subscribe_to_events, 5, Duration::from_millis(500));
         for event in events {
@@ -406,8 +408,8 @@ impl SettingsManager {
                 }
                 Ok(SwayEvent::Other) => continue,
                 Err(e) => {
-                    warn!("{e}");
-                    return;
+                    error!("Lost sway's events: {e}. Exiting");
+                    std::process::exit(1);
                 }
             };
             if sender.send(message).is_err() {
