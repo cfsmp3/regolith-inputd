@@ -473,6 +473,11 @@ fn a_burst_of_changes_is_mirrored_as_its_final_value(ipc: Ipc) {
         "input type:touchpad pointer_accel -0.25",
         "input type:touchpad pointer_accel 0.75",
     ]);
+    assert_eq!(daemon.wait_for_gsetting(TOUCHPAD, "speed", "0.75"), "0.75");
+    assert_eq!(
+        daemon.wait_for_gsetting(TOUCHPAD, "tap-to-click", "true"),
+        "true"
+    );
     settle();
     assert_eq!(touchpad.changes(), ["speed: 0.75", "tap-to-click: true"]);
 }
