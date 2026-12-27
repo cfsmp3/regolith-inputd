@@ -537,9 +537,11 @@ impl Supervisor {
         }
         self.next_panel_check = now + PANEL_CHECK_INTERVAL;
         let ours = panel.child.id();
+        // A process the panel forked keeps its name and environment until
+        // it runs its own program: it is not a second panel.
         let others: Vec<String> = panels_on_display()
             .into_iter()
-            .filter(|pid| *pid != ours)
+            .filter(|pid| *pid != ours && parent(*pid) != Some(ours))
             .map(|pid| pid.to_string())
             .collect();
         if others.is_empty() {
@@ -949,6 +951,13 @@ fn alive(pid: u32) -> bool {
     })
 }
 
+/// The parent of process `pid`, if it still runs.
+fn parent(pid: u32) -> Option<u32> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let (_, rest) = stat.rsplit_once(") ")?;
+    rest.split(' ').nth(1)?.parse().ok()
+}
+
 fn signal(pid: u32, signal: libc::c_int) {
     if let Ok(pid) = libc::pid_t::try_from(pid) {
         // SAFETY: kill() only sends a signal; it touches no memory.
@@ -1180,8 +1189,8 @@ fn follow_sway_events(shared: &Shared) -> Fallible<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        active_source, engine_descriptions, is_true, on_display, runs_own_panel, xkb_engine,
-        DEFAULT_ENGINE,
+        active_source, engine_descriptions, is_true, on_display, parent, runs_own_panel,
+        xkb_engine, DEFAULT_ENGINE,
     };
     use crate::ibus_engines::{EngineDesc, EngineLabel, Engines};
     use crate::input_sources::EffectiveSource;
@@ -1342,6 +1351,15 @@ mod tests {
         let inputs = vec![json!({"identifier": "0:0:x11-keyboard", "type": "keyboard",
                    "xkb_layout_names": ["English (US)"], "xkb_active_layout_index": 0})];
         assert_eq!(active_source(&inputs, &sources, &locale, &rules), None);
+    }
+
+    #[test]
+    fn a_process_parent_is_read_from_proc() {
+        assert_eq!(
+            parent(std::process::id()),
+            Some(std::os::unix::process::parent_id())
+        );
+        assert_eq!(parent(u32::MAX), None);
     }
 
     #[test]
